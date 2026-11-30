@@ -1,7 +1,7 @@
 # RF calibration against measured links
 
-Status: in progress (started 2026-11-22). This page describes the method, the
-file contracts between stages and, once available, the results. It records
+Status: in progress (first run 2026-11-22, rerun 2026-11-30). This page
+describes the method, the file contracts between stages and the results. It records
 measurements of RepeaterNet's path-loss predictions against real receptions.
 [Wired into rf-core](#wired-into-rf-core) describes how the planner now uses
 the results.
@@ -522,7 +522,7 @@ diffraction separately. [ITU-R P.526-16 §4.5.2](https://www.itu.int/rec/R-REC-P
 - Norway (Kartverket 10 m DTM and DOM) and world (Copernicus GLO-30, a surface
   model, at 30 m) are reported separately.
 
-## Results
+## Results: first run 2026-11-22
 
 First run on 2026-11-22. The data comes from captures over 20–30 hours:
 CoreScope from 2026-11-20 23:00 to 2026-11-21 19:10 UTC, plus the Meshtastic
@@ -821,69 +821,277 @@ receiver estimate was 3.555 GB, plus a later 0.128 GB shadow estimate.
 The retry fetched 2.631 GB of upstream terrain with no failed tiles.
 The first attempt had confirmed at least 0.043 GB before it stopped.
 
-### Recommendations
+## Results: rerun 2026-11-30
 
-1. **Use DTM for diffraction and model trees and buildings as terminal
-   clutter, not as obstacles.** DOM as an obstacle surface is about 21 dB too
-   pessimistic in every subset. Offer the P.2108 §3.1 height-gain correction,
-   with clutter height from DOM − DTM within 30 m of the terminal, as a
-   per-site option. It helps relay-to-observer links but not zero-hop links
-   from companion devices. Outside Norway, GLO-30 needs the same treatment:
-   prefer a bare-earth global DEM where available.
-2. **Make P.526 delta-Bullington the default engine.** It is never worse than
-   Bullington in any subset (+0.011 in Norway, +0.076 in Benelux on the full
-   dataset) and is the complete ITU method. Offer three-edge Deygout as an
-   option: it is best in Norway (+0.035, or +0.048 with P.2108) but no better
-   in Benelux. Revisit once several weeks of capture exist.
-3. **Never certify on coarse steps.** Keep the 10 m final step. Coverage and
-   screening at 200 m are about 4 dB more optimistic and score lower in both
-   regions, so lower the coverage step or subtract a step-dependent allowance.
-4. **Correct the default budget by 2–5 dB.** On all MeshCore links the planner
-   is about 5 dB optimistic, and on the cleanest subsets 1.5–2.5 dB. Present
-   location and siting uncertainty separately, as a ±15–20 dB band for unknown
-   sites, instead of folding it into the fade margin. SondeHub independently
-   shows receiver offsets with a 6–9 dB spread.
-5. **Keep k = 1.** k = 4/3 never improved a score, and the SondeHub horizon
-   check did not support a larger k.
-6. **Wiring into `rf-core`.**
-   - Add `DiffractionModel { Bullington, DeltaBullington, Deygout3 }` to
-     `RfSettings` behind the plan's existing `rf.diffraction_model`, and move
-     the ports from `rf-calibration/src/engines/` into `rf-core`.
-   - Add a per-site `TerminalClutter { None, P2108Dom }` with the DOM-derived
-     height.
-   - Include both in the RF model fingerprint, so saved coverage and route
-     caches invalidate.
-   - Live coverage computes Bullington incrementally on a convex hull.
-     Delta-Bullington needs a running least-squares smooth-earth fit per ray,
-     which can also be done incrementally. Deygout is not incremental and
-     should start in route certification only.
+The rerun used the unchanged method on more data. CoreScope captures ran from
+2026-11-20 23:00 UTC in Norway, 2026-11-21 in Benelux and 2026-11-23 in Denmark
+and Rhineland, until 2026-11-30 08:50 UTC. All numbers are dB unless stated.
+Reports are in `<work>/runs/2026-11-30/report-{norway,norway-le100,world,world-le100}/`.
+The `-le100` runs drop links flagged `over_100km`.
 
-### Wired into rf-core
+### Pooled captures from several analyzers
 
-Recommendations 1–6 are implemented in the planner (2026-11-22). Every
-calibrated number lives in one file,
+Four CoreScope analyzers were captured: Norway, Benelux, Denmark and
+Rhineland. Their observer networks overlap, so one packet can reach several
+analyzers. The extractor now pools them (dataset schema 3):
+
+- A reception is identified by transmitter, receiver, packet hash and
+  observer. Copies of the same reception uploaded to several hosts count once,
+  keeping the largest repeat count any single host recorded.
+- Detection opportunities are counted across hosts. The earliest `first_seen`
+  for a hash sets the reference time, and a pair counts as heard if any host
+  attributes a copy to it. A pair is published as never heard only if no host
+  has an attributable reception of any kind.
+- Records for the same pair are pooled when their endpoints are within 5 m.
+  Different positions produce separate records and profiles (`a~b~2`).
+- `witness_sources` lists the contributing hosts. `calibrate.py` reports
+  held-out scores per witness host; a shared link counts once in the regional
+  fit and appears under every host that saw it.
+
+Terrain planning is now done in spatial chunks, which stopped an out-of-memory
+failure at 46 GB. `calibrate.py --jobs` fits configurations in parallel worker
+processes. The [method sections](#corescope-receptions) above describe the
+pooling rules in full.
+
+| Region | Evidence | Links | Receptions |
+| --- | --- | ---: | ---: |
+| Norway | MeshCore flood last hop | 176 | 466,497 |
+| Norway | MeshCore zero-hop advert | 119 | 3,551 |
+| Norway | MeshCore never heard | 1,543 | — |
+| Norway | MeshCore relay hop (presence only) | 2,946 | 679,175 |
+| Norway | MeshCore TRACE hop (SNR) | 80 | 401 |
+| World | MeshCore flood last hop | 2,119 | 7,205,786 |
+| World | MeshCore zero-hop advert | 1,378 | 29,328 |
+| World | MeshCore never heard | 28,019 | — |
+| World | MeshCore relay hop (presence only) | 45,830 | 6,470,768 |
+| World | MeshCore TRACE hop and neighbour report (SNR) | 465 | 2,451 |
+
+The fits score 188 heard and 1,493 never-heard links in Norway, and 5,236
+heard and 26,824 never-heard links elsewhere, after the usual quality filters
+and the requirement that every engine predicts the link. Profiling wrote
+67,867 profiles. It dropped 583 non-Norwegian paths (0.9%) that cross a gap at
+a GLO-30 1° tile corner near 51°N 7°E. This is a known issue and is not fixed.
+
+### Norway (Kartverket 10 m)
+
+Held-out Δ log score per link against Bullington on DTM (10 m, k = 1). The
+AUC for heard against never-heard links is 0.94 for every DTM engine. Bias is
+measured minus predicted signal with planner defaults (24.3 dB budget, 3 m
+antennas) and no model correction, so positive means pessimistic.
+
+| Configuration | Δ log score (±SE) | Bias as configured | Heard-link CV RMSE |
+| --- | ---: | ---: | ---: |
+| Deygout over DOM as obstacle | +0.111 ± 0.011 | +24.7 | 31.2 |
+| P.1812 with woodland clutter, k = 4/3 | +0.107 ± 0.014 | +34.3 | 33.3 |
+| Giovaneli over DOM as obstacle | +0.104 ± 0.011 | +23.4 | 30.6 |
+| Epstein–Peterson over DOM as obstacle | +0.095 ± 0.012 | +22.0 | 30.0 |
+| **Deygout on DTM + DOM P.2108 terminal clutter** | **+0.084 ± 0.007** | +8.0 | 27.8 |
+| ITM 90% time, DTM | +0.066 ± 0.005 | +2.4 | 30.7 |
+| Delta-Bullington on DTM + P.2108 | +0.059 ± 0.005 | +5.3 | 26.7 |
+| ITM 50%, DTM | +0.053 ± 0.005 | +1.6 | 30.2 |
+| **Deygout on DTM** | **+0.049 ± 0.004** | +0.4 | 26.1 |
+| Giovaneli on DTM | +0.041 ± 0.004 | +0.1 | 24.5 |
+| Delta-Bullington on DTM | +0.017 ± 0.002 | −2.3 | 25.0 |
+| Bullington on DTM (baseline) | 0 | −2.9 | 24.5 |
+| Bullington on DTM, 200 m step | −0.024 ± 0.003 | −7.1 | 24.4 |
+| Free space | −0.949 ± 0.016 | −24.2 | 24.5 |
+
+- **Among configurations that diffract over DTM, Deygout with P.2108 terminal
+  clutter leads.** Deygout alone beats delta-Bullington (+0.049 against
+  +0.017), and P.2108 adds about 0.035 to Deygout and 0.042 to
+  delta-Bullington.
+- **DOM as an obstacle surface now scores highest, which is an open
+  question.** The 2026-11-22 run rejected it (+0.013 ± 0.048, about 21 dB
+  pessimistic). Now Deygout, Giovaneli and Epstein–Peterson over DOM score
+  +0.095 to +0.111, and P.1812 with woodland clutter +0.107. They score well
+  only because the cross-validated fit absorbs a budget constant 20–30 dB
+  lower than the planner's. As configured they are 22–34 dB too pessimistic,
+  and their heard-link errors are the largest in the table. The planner keeps
+  DTM as the diffraction surface. Adopting DOM obstacles would need a large,
+  separately calibrated correction. This needs another rerun before deciding.
+- **Most of the score comes from never-heard pairs.** The held-out score
+  covers 142 heard links and 1,493 never-heard pairs. On heard links alone,
+  Deygout + P.2108 is not more accurate than Bullington on DTM: CV RMSE
+  27.8 against 24.5 dB, CV sd 27.5 against 24.6 dB, in-sample σ 15.0 against
+  13.0, and the same AUC of 0.94. Its advantage is mainly in predicting which
+  pairs fail.
+- **Meshtastic SNR goes the other way.** On 44 heard Norwegian Meshtastic
+  links with usable positions, Deygout + P.2108 scores −0.531 ± 0.106 and
+  Deygout alone −0.296 ± 0.037 against Bullington. The sample is small and
+  public positions are coarse, so it cannot select an engine, but it is the
+  only Norwegian evidence against the choice.
+- **Excluding links over 100 km changes nothing.** Every Δ moves by at most
+  0.003 and the ranking is unchanged.
+- **Coarse steps still hurt.** The 200 m step loses 0.024 and is 4.2 dB more
+  optimistic.
+
+### Rest of world (Copernicus GLO-30, 30 m)
+
+Held-out Δ log score against Bullington on GLO-30 (30 m, k = 1). AUC 0.91.
+Per-region columns use the witness-host breakdown, so shared links appear in
+more than one column.
+
+| Configuration | All | Benelux | Denmark | Rhineland |
+| --- | ---: | ---: | ---: | ---: |
+| ITM 90% time | +0.030 ± 0.001 | +0.054 | +0.036 | +0.018 |
+| **Delta-Bullington** | **+0.003 ± 0.002** | +0.026 | +0.023 | −0.013 |
+| Bullington (baseline) | 0 | 0 | 0 | 0 |
+| Deygout | −0.005 ± 0.001 | −0.006 | +0.001 | −0.006 |
+| Giovaneli | −0.015 ± 0.001 | −0.023 | −0.013 | −0.012 |
+| Bullington, 200 m step | −0.027 ± 0.001 | −0.031 | – | – |
+| Free space | −0.342 ± 0.003 | −0.344 | – | – |
+
+- **Delta-Bullington is the best Rust engine on GLO-30,** although by a
+  margin within the clustering noise overall. It gains in Benelux and Denmark
+  and loses slightly in Rhineland. Up to 100 km it scores +0.011 ± 0.001.
+- **Multi-edge engines do not help on a surface model.** GLO-30 includes
+  trees and buildings, so it presents many knife edges, and Deygout
+  over-counts them as it does over DOM in Norway.
+- **ITM 90% leads in every region.** It is the only engine that beats
+  Bullington everywhere, but it does not beat Deygout + P.2108 in Norway.
+  Porting it is on the roadmap for areas outside Norway.
+
+### Budget bias and model correction
+
+Bias as configured on heard links, before the model correction:
+
+| Terrain and engine | All links | Up to 100 km |
+| --- | ---: | ---: |
+| Kartverket, Deygout + P.2108 | +8.0 | +7.7 |
+| Kartverket, Deygout | +0.4 | +0.1 |
+| Kartverket, delta-Bullington | −2.3 | −2.6 |
+| GLO-30, delta-Bullington | −5.0 | −7.0 |
+| GLO-30, Bullington | −8.2 | −9.3 |
+
+With the former 3 dB correction, Norway delta-Bullington was 0.7 dB
+pessimistic, world delta-Bullington 2.0 dB optimistic and world Bullington
+5.2 dB optimistic.
+
+Heard links are truncated towards strong signals, so these figures understate
+optimism. Other estimators disagree widely:
+
+- Budget constants fitted with node offsets and never-heard pairs sit
+  3.4–3.8 dB below the planner budget in Norway (Deygout, with or without
+  P.2108) and 13 dB below it on GLO-30 (delta-Bullington).
+- A censored fit of one offset to the as-configured predictions, including
+  never-heard pairs, gives −15 to −30 dB with σ ≈ 21–26 dB. Never-heard pairs
+  whose receivers are badly sited dominate it (receive-side spread σ ≈ 18 dB),
+  so it does not measure a usable budget offset.
+
+The decision:
+
+- **Kartverket (bare earth): keep 3 dB.** It matches the fitted budget
+  constant and leaves heard links about 3 dB pessimistic under Deygout. The
+  data does not support a change.
+- **GLO-30 (surface model): raise to 8 dB.** Heard links are 5–7 dB
+  optimistic before correction, and the fitted constant points further. 8 dB
+  puts GLO-30 heard links at the same +3 dB as Norway.
+- **P.2108 does not get its own correction.** At 3 m antennas it adds about
+  7.6 dB on heard links, but with fitted heights the budget constant moves by
+  only 0.4 dB. The extra loss mostly reflects antennas below the local clutter,
+  so the planner shows it rather than cancelling it. Users should enter real
+  antenna heights.
+
+### Variability
+
+The median within-link time variability (links with n ≥ 10) is σ_t = 3.2 dB
+in Norway (P90 5.4) and 2.7 dB elsewhere (P90 5.1), up from 2.5 and 2.0 in the
+first run. The planner now quotes σ ≈ 3 dB. The 10 dB fade margin still covers
+time fading on a known link: it is about 3σ for the median link and 1.9σ for
+the P90 link. Receive-side
+siting spread remains about 18 dB in Norway, so location uncertainty is still
+shown separately.
+
+### Relay, TRACE and neighbour evidence
+
+Every one of these evidence types favours free space over any terrain engine:
+
+| Evidence | Region | Links | Free space | Delta-Bullington | Deygout | Deygout + P.2108 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Relay hop (presence) | Norway | 2,507 | +0.156 | −0.050 | −0.054 | −0.122 |
+| Relay hop (presence) | World | 41,117 | +0.033 | −0.013 | +0.003 | – |
+| TRACE hop SNR | Norway | 80 | +0.735 | −0.023 | −0.269 | −0.110 |
+| TRACE hop SNR | World | 131 | +0.218 | −0.094 | −0.035 | – |
+| Observer neighbour SNR | World | 286 | +0.135 | −0.434 | −0.066 | – |
+
+Relay hops are presence-only: a hop is recorded only when a relay forwarded a
+packet another observer then heard, and there is no record of the hops that
+failed. That evidence is lower-censored with no non-detections, so the model
+that predicts the least loss always fits it best. TRACE and neighbour reports
+are a few hundred self-selected strong links with SNR that saturates near
+the top of the range. None of these can choose an engine. They remain in the
+report as checks on extraction and budget.
+
+## Recommendations
+
+1. **Route certification picks its engine from the terrain.** On bare-earth
+   terrain (Kartverket in Norway), use three-edge Deygout. On a surface model
+   used as ground (Copernicus GLO-30 outside Norway), use delta-Bullington.
+   Both choices are the best Rust engine for that terrain in the 2026-11-30
+   rerun.
+2. **Add P.2108 terminal clutter wherever DOM is available.** Use DOM minus
+   DTM within 30 m of each terminal. It improves both engines in Norway. Users
+   with their own surface model can supply it as GeoTIFF files or a WCS
+   service. It is then used for terminal clutter in Norway and elsewhere.
+3. **Keep live and saved coverage on delta-Bullington.** It updates
+   incrementally along each ray while a site is dragged; Deygout cannot.
+4. **Keep DTM as the diffraction surface** for now. DOM obstacles scored
+   highest only with a 20–30 dB lower budget. Revisit after the next rerun.
+5. **Model correction by terrain:** 3 dB on bare earth, 8 dB on surface
+   models.
+6. **Never certify on coarse steps, and keep k = 1.** Both findings held in
+   the rerun.
+7. **ITM for areas outside Norway** is the next engine to port. ITM 90% was
+   the only engine better than Bullington in every region, but not better
+   than Deygout + P.2108 in Norway. It is on the [roadmap](ROADMAP.md).
+
+## Wired into rf-core
+
+The planner implements these recommendations (2026-11-30). Every calibrated
+number lives in
 [`rust/crates/rf-core/src/calibration.rs`](../rust/crates/rf-core/src/calibration.rs).
 After a rerun, change the values there. The server sends them to the dashboard
-as the read-only `calibration` object in `/api/state`, so neither the JSON
-defaults nor the dashboard repeat them.
+as the read-only `calibration` object in `/api/state`, including the engine
+and correction for each kind of terrain, so neither the JSON defaults nor the
+dashboard repeat them.
+
+`calibration::GroundModel` is `bare_earth` unless any ground tile of the
+result came from a source marked `surface_model` (Copernicus GLO-30 and
+GLO-90). Uploaded ground files count as bare earth. The server reads it from
+the `sources.json` written with each downloaded terrain generation.
+`calibrated_diffraction_model(ground, use)` and
+`calibrated_model_correction_db(ground)` resolve the plan's automatic
+settings.
 
 | Setting | Default | Where it applies |
 | --- | --- | --- |
-| `rf.diffraction_model` | `delta_bullington` (also `bullington`, `deygout3`) | Route search, link checks and saved coverage. Live coverage runs delta-Bullington incrementally and falls back to it when Deygout is selected. |
-| `rf.obstacle_surface` | `ground` (DTM). `surface` restores DOM as obstacles | Everywhere. DOM is otherwise used only for terminal clutter. |
-| `rf.model_correction_db` | 3 dB, added to path loss | Every budget. |
-| `terminal_clutter` per role, with per-router overrides | `none` (`p2108_dom` optional) | P.2108 §3.1 at that end, using the median DOM − DTM within 30 m. The planner samples a disc around the site rather than the path. |
-| Final route step | at most 10 m | Route certification. Screening at 200 m and 50 m is unchanged and has no allowance. |
-| Coarse-step allowance | 0 / 1.6 / 4.2 dB at 10 / 50 / 200 m, interpolated on log step, relative to native resolution | Saved coverage, targets, point checks and live coverage (about 1 dB at the 30 m live detail). |
+| `rf.diffraction_model` | `auto`: Deygout on bare earth, delta-Bullington on surface models. `deygout3`, `delta_bullington` and `bullington` override it. | Route search, screening and certification, link checks and placement. Live coverage, saved coverage, targets and point checks always use delta-Bullington; an explicit Deygout falls back to delta-Bullington there too. |
+| `rf.model_correction_db` | `null` (automatic): 3 dB on bare earth, 8 dB on surface models. A number from 0 to 20 dB overrides it. | Every budget. |
+| `terminal_clutter` per role, with per-router overrides | `p2108_dom`, which applies only where the project has DOM at the site. `none` turns it off. | P.2108 §3.1 at that end, using the median DOM − DTM within 30 m of the site. |
+| Clutter source | Plan `terrain.dom_source`: automatic, a data source offering DOM (including your own GeoTIFF files or WCS), or none | Which DOM is downloaded for the terminal clutter. Uploaded DOM files are always used. |
+| `rf.obstacle_surface` | `ground` (DTM). `surface` restores DOM as obstacles | Everywhere. |
+| Final route step | at most 10 m | Route certification. |
+| Coarse-step allowance | 0 / 1.6 / 4.2 dB at 10 / 50 / 200 m, interpolated on log step, relative to native resolution | Saved coverage, targets, point checks and live coverage. |
 | k-factor | 1.0 | Unchanged. |
 
-Analysis shows the prediction spread (σ ≈ 15 dB for a new site) next to the
-key figures, separately from the fade margin, which covers time fading
-(σ ≈ 2.5 dB). The calibration harness calls the rf-core engines, and its
-prediction files are byte-identical to those from the earlier copies. Plans
-saved before this change store `"bullington"` without `obstacle_surface` and
-now get the calibrated default. Saved coverage and route caches from the old
-model are stale (`coverage-rust-v2`, `route-rust-v2`).
+Each route result carries a `propagation` object: the engine used and the
+plan setting that chose it, the coverage engine, the ground model, the names
+of the ground and clutter sources, whether terminal clutter applied, and the
+correction. Analysis shows it under the key figures. The CSV export adds
+`ground_data` and `clutter_source` columns next to the per-link
+`diffraction_model`. The GeoJSON export carries the object at the top level,
+and the HTML report lists it under Planning assumptions. Analysis also quotes
+the time variability (σ ≈ 3 dB) next to the fade margin, separately from the
+new-site spread (σ ≈ 15 dB).
+
+The route cache key includes the resolved engine and correction. Route and
+coverage model versions moved to `route-rust-v3` and `coverage-rust-v3`, so
+results calculated under the old defaults are stale. Plans saved before this
+change keep the engine and correction they stored, so they keep their
+results. Choose **Automatic** in the propagation settings to adopt the
+calibrated choice.
+
+### Live coverage timing (2026-11-22)
 
 Live coverage time per site (HTTP `elapsed_ms`, median of 8 runs after
 warm-up, Oslo fjord endpoints, Kartverket 10 m DTM + DOM, 16 threads):
@@ -901,21 +1109,28 @@ The live delta term uses running prefix sums and hull queries for the
 smooth-earth fit, a closed-form smooth-profile Bullington, and tabulated
 P.526 spherical-earth functions. The measured error is at most 0.0013 dB
 against the exact rf-core function, well inside the 0.5 dB display step.
-Route certification always uses the exact rf-core evaluator. Most of the
-remaining cost at B's 10 m step comes from DTM itself: without trees, more
-rays stay in line of sight and take the O(n) Bullington line-of-sight scan.
+Route certification always uses the exact rf-core evaluator.
 
-### Caveats and next steps
+## Caveats and next steps
 
-- About one day of mesh captures. Let the captures run for several weeks and
-  rerun the pipeline unchanged. Report node-clustered bootstrap intervals once
-  there are enough nodes; the current standard errors ignore clustering.
-- Antenna heights and hardware are unknown, which the fit handles with priors
-  and node offsets. Observers registering their antenna height and gain would
-  sharpen absolute calibration more than any engine change.
-- Public Meshtastic positions are too coarse for engine selection. Use them
-  only for budget checks, or where exact positions are known.
-- Fit the excess-loss scale per block. A single scale across blocks is
+- **Standard errors ignore node clustering.** Treat differences under about
+  0.01 as noise. Report node-clustered bootstrap intervals once there are
+  enough nodes.
+- **The score rewards predicting failures.** Never-heard pairs dominate the
+  held-out log score. On heard links the chosen engines are not more accurate
+  than Bullington.
+- **DOM as an obstacle surface is unresolved.** It scored highest in Norway
+  with a 20–30 dB budget offset. Rerun before adopting or rejecting it.
+- **Meshtastic SNR disagrees** with Deygout + P.2108 in Norway (44 links).
+  Exact positions would make this evidence usable.
+- **GLO-30 tile-corner gap.** 583 paths (0.9% of non-Norwegian paths) near
+  51°N 7°E were dropped because a 1° GLO-30 tile corner returned no data. It
+  is a known issue, tracked on the roadmap.
+- **Seven to nine days of captures.** Keep capturing and rerun unchanged. Antenna
+  heights and hardware are unknown; observers registering their antenna
+  height and gain would sharpen the absolute calibration more than any engine
+  change.
+- **Fit the excess-loss scale per block.** One scale across blocks is
   dominated by whichever source has the most links.
-- Profiles with gaps over water are dropped (44 paths). Filling sea with 0 m
-  would keep long coastal paths.
+- **Profiles with gaps over water are dropped.** Filling sea with 0 m would
+  keep long coastal paths.

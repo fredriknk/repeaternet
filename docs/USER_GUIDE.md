@@ -292,19 +292,36 @@ margin · dB**. Choose **RF propagation + diffraction** or **Strict line of sigh
 + Fresnel** in **Link validation**. Under **Antenna & propagation assumptions**,
 set **Height AGL · m**, **Gain · dBi** and **Feed loss · dB** for **Endpoint A**,
 **Endpoint B** and **Repeaters**. AGL is height above ground level. Each role
-also has a **Terminal clutter** setting. The default is **None**. Choose
-**Nearby trees and buildings (P.2108 from DOM)** to use local surface height
-around the site. On a proposed or MeshCore router, open **Edit site** from the
-sidebar or right-click the map marker to override the repeater default.
+also has a **Terminal clutter** setting. The default, **Nearby trees and
+buildings (P.2108 from DOM)**, uses the surface height around the site wherever
+the project has surface terrain (DOM), and has no effect where it has none.
+Choose **None** to turn it off. The DOM comes from the **Clutter source (DOM)**
+chosen in the Terrain step. On a proposed or MeshCore router, open **Edit
+site** from the sidebar or right-click the map marker to override the repeater
+default.
 
 Under **Propagation model**, the default **Diffraction model** is
-**Delta-Bullington**. You can choose **Bullington** (the previous default) or
-**Deygout 3-edge** for route search. Live coverage uses Delta-Bullington when
-Deygout is selected. **Diffraction surface** defaults to **Ground (DTM)**.
-Using **Surface with trees and buildings (DOM)** can substantially overestimate
-diffraction loss. **Model correction · dB** adds 3 dB of loss by default and
-accepts 0–20 dB. **Earth k-factor**, **Fresnel clearance fraction · 0–1** and
-**Miscellaneous loss · dB** are in the same assumptions group.
+**Automatic · calibrated for the terrain**. Route search then uses the engine
+that predicted measured MeshCore links best on your route's terrain:
+
+| Route terrain | Route search | Coverage | Model correction |
+| --- | --- | --- | --- |
+| Bare-earth ground, such as Kartverket in Norway or your own uploaded ground files | Deygout 3-edge | Delta-Bullington | 3 dB |
+| Surface model used as ground, such as Copernicus GLO-30 | Delta-Bullington | Delta-Bullington | 8 dB |
+
+Live and saved coverage always use Delta-Bullington, because it can follow a
+site while you drag it. To override the choice, select **Deygout 3-edge**,
+**Delta-Bullington** or **Bullington** (the previous default). **Diffraction
+surface** defaults to **Ground (DTM)**. Using **Surface with trees and buildings
+(DOM)** can substantially overestimate diffraction loss. **Model correction**
+defaults to **Automatic · calibrated for the terrain**. Choose **Custom value**
+to enter 0–20 dB of extra loss yourself. **Earth k-factor**, **Fresnel
+clearance fraction · 0–1** and **Miscellaneous loss · dB** are in the same
+assumptions group.
+
+Projects saved before the 2026-11-30 calibration keep the engine and correction
+they stored. Select **Automatic** in both fields to use the calibrated
+choice.
 
 The starter profile uses 869.5 MHz, 22 dBm transmit power, −130 dBm sensitivity,
 a 10 dB fade margin and 0 dB miscellaneous loss. All three antenna defaults are
@@ -577,6 +594,9 @@ details and terrain profiles. Expand **Directional link budget** below a chart
 to see the budget for that hop. Printing includes the budgets automatically.
 Route exports include the diffraction model for each hop and the model
 correction, terminal clutter and terrain sampling allowance in each direction.
+They also record the ground data and the clutter source the route used: CSV in
+the `ground_data` and `clutter_source` columns, GeoJSON in a top-level
+`propagation` object, and the HTML report under **Planning assumptions**.
 
 ![Route export links for CSV, GeoJSON and the HTML report](images/route-exports.png)
 
@@ -609,11 +629,12 @@ replaces it when you let go. Editing coordinates, antenna heights, router
 policies or radio settings in the sidebar recalculates the affected sites the
 same way. Other sites keep their maps, so only the site you changed is redrawn.
 
-The live model defaults to calibrated Delta-Bullington diffraction over ground
-terrain. It includes free-space loss, Earth curvature, model correction, any
-terminal clutter enabled for the site, and a sampling allowance for the selected
-detail level. The live status reports the fallback to Delta-Bullington when
-Deygout is selected for route search. In **Strict LOS** validation mode, places
+The live model uses calibrated Delta-Bullington diffraction over ground
+terrain, whatever engine route search uses. It includes free-space loss, Earth
+curvature, the model correction for the terrain, terminal clutter at the site
+where surface terrain exists, and a sampling allowance for the selected detail
+level. If you choose **Deygout 3-edge** yourself, the live status reports the
+fallback to Delta-Bullington. In **Strict LOS** validation mode, places
 without line of sight are shown as uncovered. Fresnel clearance is evaluated
 for route links.
 
@@ -886,9 +907,13 @@ supported projected CRS and metre units.
   The model places an antenna at ground elevation plus its configured height
   and uses ground terrain to score candidate sites.
 - **DOM** is surface elevation and can include trees and buildings. Where
-  available, the model can subtract DTM from DOM around a site to estimate
-  terminal clutter when enabled. DOM supplies diffraction obstacles only when
-  you choose **Surface with trees and buildings (DOM)**.
+  available, the model subtracts DTM from DOM within 30 m of a site to estimate
+  terminal clutter. DOM supplies diffraction obstacles only when you choose
+  **Surface with trees and buildings (DOM)**.
+- Some global elevation models, such as Copernicus GLO-30, are surface models
+  offered as ground. Route search treats them as **surface model terrain**:
+  it uses Delta-Bullington and a larger model correction, because trees and
+  buildings are already part of the ground.
 - A missing or masked ground sample is unknown. It cannot certify a link or
   coverage cell. A raster's outline shows its footprint. It can contain
   no-data gaps.
@@ -1061,16 +1086,17 @@ the preview. In portrait, the selection panel opens below the map.
 
 Route search and saved coverage combine free-space loss, antenna gains and feed
 losses, Earth curvature, Fresnel clearance, terrain diffraction and receiver
-sensitivity. Delta-Bullington over bare-earth terrain is the default. The model
-correction accounts for measured optimism in the link budget. An optional
+sensitivity. By default route search uses Deygout over bare-earth terrain and
+Delta-Bullington over surface models; coverage always uses Delta-Bullington.
+The model correction accounts for measured optimism in the link budget. The
 terminal clutter correction estimates the effect of nearby buildings or trees
 using the difference between the surface and ground elevations around a site.
-The directional budgets in **Analysis** show the diffraction model, model
-correction, terminal clutter and sampling allowance for both directions.
-Saved coverage applies a sampling allowance for profiles sampled more
-coarsely than the native terrain. Both directions must pass to certify a hop.
-Deygout can be used for route search. Live coverage falls back to
-Delta-Bullington and reports the change in its status.
+Below the key figures, **Analysis** names the engine, the ground data, the
+clutter source and the model correction the result used. The directional
+budgets show the diffraction model, model correction, terminal clutter and
+sampling allowance for both directions. Saved coverage applies a sampling
+allowance for profiles sampled more coarsely than the native terrain. Both
+directions must pass to certify a hop.
 
 ~~~text
 FSPL = 32.44 + 20 log10(distance_km) + 20 log10(frequency_MHz)
@@ -1101,9 +1127,9 @@ Use the numbers and the validation result with the map colors. Compare the
 weakest direction on each hop, the weakest hop across the whole network and
 the independent-path count. Margin bands describe the modeled reserve after
 the configured fade margin. At an unmeasured site, signal strength often differs
-from the budget by about ±15.0 dB in the initial calibration. The configured
-fade margin is a reserve for changes over time, where the calibration found a
-typical standard deviation of about 2.5 dB. Analysis shows the prediction
+from the budget by about ±15.0 dB in the calibration. The configured fade
+margin is a reserve for changes over time, where the calibration found a
+typical standard deviation of about 3 dB. Analysis shows the prediction
 spread separately, since site uncertainty depends on factors such as local
 obstacles and antenna placement.
 
