@@ -116,11 +116,17 @@ class CensoredMixedModel(unittest.TestCase):
                 (work / name).write_text("".join(json.dumps(x) + "\n" for x in records), encoding="utf-8")
             args = ["--work-dir", str(work), "--configs", "fixture,rfcore_bullington"]
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(calibrate.main(args), 0)
+                self.assertEqual(calibrate.main(args + ["--jobs", "2"]), 0)
+                self.assertEqual(calibrate.main(args + ["--jobs", "1", "--report-name", "serial"]), 0)
                 self.assertEqual(calibrate.main(args + [
                     "--evidence", calibrate.RELAY, "--report-name", "relay", "--exclude-flag", "over_100km",
                 ]), 0)
             default = json.loads((work / "report/results.json").read_text(encoding="utf-8"))
+            serial = json.loads((work / "serial/results.json").read_text(encoding="utf-8"))
+            for result in (default, serial):
+                result.pop("args", None)
+                result.get("subset", {}).pop("report_name", None)
+            self.assertEqual(default, serial, "parallel config fits must match the serial run")
             base = "rfcore_bullington|dtm|none|30|1"
             self.assertEqual(default["regions"]["world"]["baseline_config"], base)
             self.assertEqual(set(default["evidence"]), set(calibrate.NEW_EVIDENCE))

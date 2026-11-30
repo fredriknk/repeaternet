@@ -19,6 +19,7 @@ import math
 import os
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -559,6 +560,7 @@ def main(argv=None) -> int:
     ap.add_argument("--evidence", default="", help="comma-separated evidence types to keep (default all)")
     ap.add_argument("--exclude-flag", action="append", default=[], help="also drop links with this flag")
     ap.add_argument("--report-name", default="report", help="output directory name under the work dir")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="worker processes for config fits (1 = serial)")
     ap.add_argument("--baseline", help="config prefix for paired log-score differences (default Bullington DTM at the region's native step and k=1)")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
@@ -675,19 +677,39 @@ def evaluate_region(region, evidence, obs_all, grids, path_of, configs, args, fe
     pos = node_positions(robs)
     folds = spatial_folds(pos, args.block_km, args.folds, args.seed)
     ref_cfg = next((c for c in rconfigs if c.startswith(args.reference)), rconfigs[0])
-    for cfg in rconfigs:
+
+    def config_grids(cfg):
         tot = np.stack([edge_fill(grids[cfg][o["link_id"]][0]) for o in robs])
         exc = np.stack([edge_fill(grids[cfg][o["link_id"]][1]) for o in robs])
         if np.isnan(tot).any():
             keep = ~np.isnan(tot).reshape(len(robs), -1).any(axis=1)
             print(f"[{region}] {cfg}: {np.sum(~keep)} links with missing predictions", file=sys.stderr)
-        r = evaluate_config(robs, tot, exc, folds, args, evidence=evidence)
-        reg["configs"][cfg] = r
-        print(
-            f"[{region}] {cfg:55s} n={r['n_observed']:4d} insample sd={r['in_sample']['sigma']:.2f} "
-            f"cv={fmt_block(r['cv'])} cfg={fmt_block(r['as_configured'])}",
-            file=sys.stderr,
-        )
+        return tot, exc
+
+    # Configs are independent fits, so evaluate them in worker processes and
+    # collect the results in config order to keep the report deterministic.
+    jobs = min(max(1, args.jobs), len(rconfigs))
+    pool = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None
+    try:
+        pending = []
+        for cfg in rconfigs:
+            tot, exc = config_grids(cfg)
+            if pool is None:
+                pending.append((cfg, evaluate_config(robs, tot, exc, folds, args, evidence=evidence)))
+            else:
+                pending.append((cfg, pool.submit(evaluate_config, robs, tot, exc, folds, args, evidence)))
+        for cfg, result in pending:
+            r = result if pool is None else result.result()
+            reg["configs"][cfg] = r
+            print(
+                f"[{region}] {cfg:55s} n={r['n_observed']:4d} insample sd={r['in_sample']['sigma']:.2f} "
+                f"cv={fmt_block(r['cv'])} cfg={fmt_block(r['as_configured'])}",
+                file=sys.stderr,
+                flush=True,
+            )
+    finally:
+        if pool is not None:
+            pool.shutdown()
     # Paired held-out log-score difference against the planner's current
     # engine, per block. SE ignores clustering by node, so read it as a floor.
     step = 10 if region == "norway" else 30
