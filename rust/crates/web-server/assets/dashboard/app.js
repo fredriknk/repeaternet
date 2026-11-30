@@ -1381,7 +1381,7 @@ function modelCorrectionSetting(parent){
   const automatic=rf.model_correction_db===null||rf.model_correction_db===undefined;
   const wrapper=document.createElement('div');wrapper.className='model-correction-setting';
   const mode=document.createElement('select');mode.id='model-correction-mode';mapEditControl(mode);
-  mode.add(new Option('Automatic · calibrated for the terrain','auto'));mode.add(new Option('Custom value','custom'));
+  mode.add(new Option('Automatic · by terrain','auto'));mode.add(new Option('Custom value','custom'));
   mode.value=automatic?'auto':'custom';
   const modeLabel=document.createElement('label');modeLabel.textContent='Model correction';modeLabel.append(mode);
   wrapper.append(modeLabel);
@@ -1430,7 +1430,7 @@ function buildPropagationSettings(parent){
   const block=document.createElement('div');block.id='propagation-model-settings';block.className='propagation-model-settings';
   block.append(mapText('h3','Propagation model'));
   select(block,rf,'diffraction_model','Diffraction model',[
-    ['auto','Automatic · calibrated for the terrain (recommended)'],
+    ['auto','Automatic · by terrain (recommended)'],
     ['deygout3','Deygout 3-edge (route search; coverage uses Delta-Bullington)'],
     ['delta_bullington','Delta-Bullington'],
     ['bullington','Bullington (previous default)']

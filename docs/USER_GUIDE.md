@@ -301,7 +301,7 @@ site** from the sidebar or right-click the map marker to override the repeater
 default.
 
 Under **Propagation model**, the default **Diffraction model** is
-**Automatic · calibrated for the terrain**. Route search then uses the engine
+**Automatic · by terrain**. Route search then uses the engine
 that predicted measured MeshCore links best on your route's terrain:
 
 | Route terrain | Route search | Coverage | Model correction |
@@ -314,7 +314,7 @@ site while you drag it. To override the choice, select **Deygout 3-edge**,
 **Delta-Bullington** or **Bullington** (the previous default). **Diffraction
 surface** defaults to **Ground (DTM)**. Using **Surface with trees and buildings
 (DOM)** can substantially overestimate diffraction loss. **Model correction**
-defaults to **Automatic · calibrated for the terrain**. Choose **Custom value**
+defaults to **Automatic · by terrain**. Choose **Custom value**
 to enter 0–20 dB of extra loss yourself. **Earth k-factor**, **Fresnel
 clearance fraction · 0–1** and **Miscellaneous loss · dB** are in the same
 assumptions group.
