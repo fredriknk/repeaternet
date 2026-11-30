@@ -729,3 +729,29 @@ fn lora_sensitivity_and_surface_height_reference() {
     a.surface_elevation_m = None;
     assert_eq!(a.antenna_absolute_elevation_m(), 23.0);
 }
+
+#[test]
+fn calibrated_engine_follows_terrain_and_use() {
+    use calibration::{
+        calibrated_diffraction_model as engine, calibrated_model_correction_db as correction,
+        GroundModel::{BareEarth, SurfaceModel},
+        ModelUse::{Coverage, RouteCertification},
+    };
+    assert_eq!(
+        engine(BareEarth, RouteCertification),
+        DiffractionModel::Deygout3
+    );
+    assert_eq!(
+        engine(SurfaceModel, RouteCertification),
+        DiffractionModel::DeltaBullington
+    );
+    for ground in [BareEarth, SurfaceModel] {
+        assert_eq!(engine(ground, Coverage), DiffractionModel::DeltaBullington);
+    }
+    assert_eq!(correction(BareEarth), calibration::MODEL_CORRECTION_DB);
+    assert!(correction(SurfaceModel) > correction(BareEarth));
+    assert_eq!(
+        Site::new("s", 0.0, 0.0).terminal_clutter,
+        TerminalClutter::P2108Dom
+    );
+}

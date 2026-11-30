@@ -1364,7 +1364,42 @@ function group(parent,obj,defs){const box=document.createElement('div');box.clas
 function select(parent,obj,key,label,options,id){const l=document.createElement('label');l.textContent=label;const s=document.createElement('select');for(const [value,text] of options)s.add(new Option(text,value));s.value=obj[key];if(id){s.id=id;mapEditControl(s);}s.onchange=()=>{if(mapEditsLocked()){s.value=obj[key];return;}obj[key]=s.value;recordEdit();invalidate(label.toLowerCase());if(id||obj===candidates)scheduleCoverageCheck();};l.append(s);parent.append(l);}
 function details(title,parent=$('settings')){const d=document.createElement('details'),s=document.createElement('summary');s.textContent=title;d.append(s);parent.append(d);return d;}
 function diffractionModelName(model){
-  return {delta_bullington:'Delta-Bullington',bullington:'Bullington',deygout3:'Deygout 3-edge'}[model]||'Unknown model';
+  return {auto:'Automatic engine',delta_bullington:'Delta-Bullington',bullington:'Bullington',deygout3:'Deygout 3-edge'}[model]||'Unknown model';
+}
+function groundModelName(ground){
+  return ground==='surface_model'?'surface model terrain':'bare-earth terrain';
+}
+function propagationSummaryText(propagation){
+  if(!propagation)return '';
+  const engine=diffractionModelName(propagation.diffraction_model);
+  const list=names=>names?.length?names.join(', '):'none';
+  const clutter=propagation.terminal_clutter_applied?`${list(propagation.clutter_sources)} (P.2108 terminal clutter)`:'none';
+  const correction=`${formatMetric(propagation.model_correction_db)} dB${propagation.model_correction_automatic?' (calibrated)':''}`;
+  return `Engine · ${engine}${propagation.diffraction_model_setting==='auto'?` (automatic for ${groundModelName(propagation.ground_model)})`:''}. Ground data · ${list(propagation.ground_sources)}. Clutter source · ${clutter}. Model correction · ${correction}. Coverage uses ${diffractionModelName(propagation.coverage_diffraction_model)}.`;
+}
+function modelCorrectionSetting(parent){
+  const automatic=rf.model_correction_db===null||rf.model_correction_db===undefined;
+  const wrapper=document.createElement('div');wrapper.className='model-correction-setting';
+  const mode=document.createElement('select');mode.id='model-correction-mode';mapEditControl(mode);
+  mode.add(new Option('Automatic · calibrated for the terrain','auto'));mode.add(new Option('Custom value','custom'));
+  mode.value=automatic?'auto':'custom';
+  const modeLabel=document.createElement('label');modeLabel.textContent='Model correction';modeLabel.append(mode);
+  wrapper.append(modeLabel);
+  const custom=document.createElement('div');custom.hidden=automatic;
+  const draft={model_correction_db:automatic?calibration.model_correction_db:rf.model_correction_db};
+  validatedSetting(custom,draft,'model_correction_db','Model correction · dB','model-correction-db',0,20);
+  const field=custom.querySelector('#model-correction-db');
+  // validatedSetting records the edit after updating the draft; mirror it into the plan first.
+  field.addEventListener('change',()=>{if(!mapEditsLocked()&&field.validity.valid&&field.value.trim())rf.model_correction_db=field.valueAsNumber;},{capture:true});
+  mode.onchange=()=>{
+    if(mapEditsLocked()){mode.value=rf.model_correction_db==null?'auto':'custom';return;}
+    custom.hidden=mode.value==='auto';
+    rf.model_correction_db=mode.value==='auto'?null:draft.model_correction_db;
+    recordEdit();invalidate('model correction');scheduleCoverageCheck();
+    if(!custom.hidden)field.focus();
+  };
+  wrapper.append(custom);
+  parent.append(wrapper);
 }
 function validatedSetting(parent,obj,key,label,id,min,max=null,step='any'){
   const field=mapEditControl(input(parent,obj,key,label)),error=mapText('span',max===null?`Enter a whole number of at least ${min}.`:`Enter a value between ${min} and ${max}.`);
@@ -1395,22 +1430,25 @@ function buildPropagationSettings(parent){
   const block=document.createElement('div');block.id='propagation-model-settings';block.className='propagation-model-settings';
   block.append(mapText('h3','Propagation model'));
   select(block,rf,'diffraction_model','Diffraction model',[
-    ['delta_bullington','Delta-Bullington (recommended)'],
-    ['bullington','Bullington (previous default)'],
-    ['deygout3','Deygout 3-edge (route search; live coverage uses delta-Bullington)']
+    ['auto','Automatic · calibrated for the terrain (recommended)'],
+    ['deygout3','Deygout 3-edge (route search; coverage uses Delta-Bullington)'],
+    ['delta_bullington','Delta-Bullington'],
+    ['bullington','Bullington (previous default)']
   ],'diffraction-model');
   select(block,rf,'obstacle_surface','Diffraction surface',[
     ['ground','Ground (DTM, recommended)'],
     ['surface','Surface with trees and buildings (DOM, very pessimistic)']
   ],'obstacle-surface');
-  validatedSetting(block,rf,'model_correction_db','Model correction · dB','model-correction-db',0,20);
+  modelCorrectionSetting(block);
   const help=details('Help: propagation model',block);help.id='propagation-model-help';help.className='help-disclosure';
-  const {terminal_clutter_radius_m:radius,model_correction_db:correction,coarse_step_allowance_db:allowances}=calibration;
+  const {terminal_clutter_radius_m:radius,coarse_step_allowance_db:allowances,engines}=calibration;
+  const bare=engines?.bare_earth,surface=engines?.surface_model;
   const coarserSteps=allowances.slice(1).map(([step,db])=>`${formatMetric(db)} dB at ${step} m`).join(' and ');
   help.append(
-    mapText('p','Bullington represents terrain as a single edge. Delta-Bullington adds a smooth-Earth correction. Deygout considers up to three edges in route search. Live coverage uses Delta-Bullington in its place.'),
-    mapText('p',`Ground elevation (DTM) is recommended. Trees do not behave like sharp terrain edges. Using surface elevation (DOM) for diffraction overestimated loss by about 21 dB in the calibration. Terminal clutter uses surface height above ground within ${radius} m of the site. It improved predictions for rooftop and mast relays. Handheld predictions did not improve.`),
-    mapText('p',`The initial calibration found predictions a few dB too optimistic, so the default correction adds ${formatMetric(correction)} dB of loss. Saved coverage also allows for ridges missed by coarse sampling (calibration found ${coarserSteps} relative to the fine-step baseline). These values may change after more measurements.`)
+    mapText('p','Bullington represents terrain as a single edge. Delta-Bullington adds a smooth-Earth correction. Deygout considers up to three edges. Coverage, live and saved, always uses Delta-Bullington, because Deygout cannot follow a dragged site.'),
+    mapText('p',`Automatic picks the engine that predicted measured MeshCore links best on each kind of terrain. On bare-earth terrain such as Kartverket's, route search uses ${diffractionModelName(bare?.route)} with a ${formatMetric(bare?.model_correction_db)} dB correction. On surface models such as Copernicus GLO-30, where trees and buildings are part of the ground, it uses ${diffractionModelName(surface?.route)} with a ${formatMetric(surface?.model_correction_db)} dB correction.`),
+    mapText('p',`Ground elevation (DTM) is recommended for diffraction. Trees do not behave like sharp terrain edges, and surface elevation (DOM) as an obstacle made predictions 20 dB or more too pessimistic. Terminal clutter (ITU-R P.2108) instead uses the surface height above ground within ${radius} m of each site. It applies only where the project has surface data (DOM), from Kartverket or a clutter source you add under Data sources. Set realistic antenna heights: an antenna below the surrounding trees or roofs loses several dB.`),
+    mapText('p',`Saved coverage also allows for ridges missed by coarse sampling (calibration found ${coarserSteps} relative to the fine-step baseline). These are predictions calibrated on about a week of measurements, and the values may change after more.`)
   );
   parent.append(block);
 }
@@ -3935,7 +3973,7 @@ function linkIssues(link){const issues=[];if(!link.los_clear)issues.push('LOS ob
 function resetRouteResultView(){
   queueMicrotask(refreshSiteSelection);
   closeRouteLinkInspector();
-  $('prediction-spread').hidden=true;
+  $('prediction-spread').hidden=true;$('propagation-summary').hidden=true;
   closeMapSelection(true);
   $('map-analysis-selection').hidden=true;
   routeLayer.clearLayers();candidateLayer.clearLayers();routeLinkLayers=[];
@@ -3991,7 +4029,7 @@ function renderRouteVerdict({links,band,margin,requested,achieved,resilient}={})
 function render(){
   queueMicrotask(refreshSiteSelection);
   closeRouteLinkInspector();
-  $('prediction-spread').hidden=true;
+  $('prediction-spread').hidden=true;$('propagation-summary').hidden=true;
   closeMapSelection(true);
   const restoreFocus=preserveMapSiteFocus();
   pruneProposedMeshLinks();
@@ -4014,6 +4052,7 @@ function render(){
   const spread=$('prediction-spread'),fade=result.rf_settings?.fade_margin_db;
   spread.textContent=`At an unmeasured site, signal strength often differs from the prediction by about ±${formatMetric(calibration.new_site_sigma_db)} dB. The ${formatMetric(fade)} dB fade margin covers changes over time (σ ≈ ${formatMetric(calibration.time_variability_sigma_db)} dB).`;
   spread.hidden=!Number.isFinite(fade);
+  const propagationCopy=$('propagation-summary');propagationCopy.textContent=propagationSummaryText(result.propagation);propagationCopy.hidden=!propagationCopy.textContent;
   {const diagnostic=$('candidate-search-diagnostic'),took=`Search took ${Number(result.elapsed_seconds||0).toFixed(1)} s.`;diagnostic.textContent=diagnostic.textContent?`${diagnostic.textContent} · ${took}`:took;diagnostic.hidden=false;$('rf-validation-note').hidden=true;}
   const linkSelector=$('analysis-link-select');linkSelector.replaceChildren();links.forEach((link,index)=>{const option=document.createElement('option');option.value=String(index);option.textContent=`${index+1}. ${analysisSiteLabel(link.source_id)} → ${analysisSiteLabel(link.target_id)} · ${(link.distance_m/1000).toFixed(2)} km · ${link.worst_margin_db.toFixed(1)} dB`;linkSelector.append(option);});$('analysis-link-picker').hidden=!links.length;
   const sites=Object.fromEntries(result.route.map(site=>[site.id,site]));

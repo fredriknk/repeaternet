@@ -228,6 +228,9 @@ fn optimize(
     let terrain = identity.context.open()?;
     selection
         .inputs
+        .resolve_terrain(&identity.context.provenance())?;
+    selection
+        .inputs
         .locations
         .retain(|site| selection.request.site_ids.contains(&site.id));
     let (transform, projected) = route_http::project_sites(&terrain, &selection.inputs.locations)?;

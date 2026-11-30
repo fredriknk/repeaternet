@@ -123,6 +123,42 @@ fn python_coverage_oracle_and_html() {
 }
 
 #[test]
+fn route_exports_record_engine_and_clutter_source() {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/route.json")).unwrap();
+    let mut route = fixture["route"].clone();
+    route["propagation"] = serde_json::json!({
+        "diffraction_model": "deygout3", "diffraction_model_setting": "auto",
+        "coverage_diffraction_model": "delta_bullington", "ground_model": "bare_earth",
+        "ground_sources": ["Kartverket"], "clutter_sources": ["Kartverket", "My DOM"],
+        "terminal_clutter_applied": true, "model_correction_db": 3.0,
+        "model_correction_automatic": true,
+    });
+    let mut output = Vec::new();
+    write_route_csv(&mut output, &route).unwrap();
+    let csv = String::from_utf8(output).unwrap();
+    assert!(csv
+        .lines()
+        .next()
+        .unwrap()
+        .ends_with(",ground_data,clutter_source"));
+    assert!(csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .ends_with(",Kartverket,Kartverket; My DOM"));
+    let mut output = Vec::new();
+    write_route_geojson(&mut output, &route, None).unwrap();
+    let geojson: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(geojson["propagation"], route["propagation"]);
+    let mut output = Vec::new();
+    write_route_html(&mut output, &route, RouteReportOptions::default()).unwrap();
+    let html = String::from_utf8(output).unwrap();
+    assert!(html.contains("Three-edge Deygout (automatic for bare-earth terrain)"));
+    assert!(html.contains("Kartverket; My DOM · P.2108 terminal clutter"));
+    assert!(html.contains("3.0 dB (calibrated)"));
+}
+
+#[test]
 fn route_export_fixture() {
     let fixture: Value = serde_json::from_str(include_str!("fixtures/route.json")).unwrap();
     let route = &fixture["route"];

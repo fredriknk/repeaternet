@@ -32,7 +32,7 @@ use repeaternet_rf_core::{
 };
 use std::{error, fmt};
 
-pub const ROUTE_MODEL_VERSION: &str = "route-rust-v2";
+pub const ROUTE_MODEL_VERSION: &str = "route-rust-v3";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OptimizationPriority {

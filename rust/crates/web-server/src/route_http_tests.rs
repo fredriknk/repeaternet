@@ -178,18 +178,12 @@ async fn state_serves_calibrated_rf_defaults_and_metadata() {
     let root = tempfile::tempdir().unwrap();
     let (app, _) = app(root.path(), "");
     let defaults = state(&app, &cookie(A)).await;
-    assert_eq!(
-        defaults["rf"]["diffraction_model"],
-        json!(c::DEFAULT_DIFFRACTION_MODEL)
-    );
+    assert_eq!(defaults["rf"]["diffraction_model"], "auto");
     assert_eq!(
         defaults["rf"]["obstacle_surface"],
         json!(c::DEFAULT_OBSTACLE_SURFACE)
     );
-    assert_eq!(
-        defaults["rf"]["model_correction_db"],
-        json!(c::MODEL_CORRECTION_DB)
-    );
+    assert!(defaults["rf"]["model_correction_db"].is_null());
     assert_eq!(defaults["rf"]["k_factor"], json!(c::K_FACTOR));
     for role in ["endpoint_a", "endpoint_b", "router"] {
         assert_eq!(
@@ -205,12 +199,24 @@ async fn state_serves_calibrated_rf_defaults_and_metadata() {
         defaults["calibration"],
         json!({
             "model_correction_db": c::MODEL_CORRECTION_DB,
+            "engines": {
+                "bare_earth": {
+                    "route": c::ROUTE_MODEL_BARE_EARTH,
+                    "coverage": c::COVERAGE_MODEL,
+                    "model_correction_db": c::MODEL_CORRECTION_DB,
+                },
+                "surface_model": {
+                    "route": c::ROUTE_MODEL_SURFACE_MODEL,
+                    "coverage": c::COVERAGE_MODEL,
+                    "model_correction_db": c::MODEL_CORRECTION_SURFACE_MODEL_DB,
+                },
+            },
             "new_site_sigma_db": c::NEW_SITE_SIGMA_DB,
             "time_variability_sigma_db": c::TIME_VARIABILITY_SIGMA_DB,
             "certification_max_step_m": c::CERTIFICATION_MAX_STEP_M,
             "coarse_step_allowance_db": c::COARSE_STEP_ALLOWANCE_DB,
             "terminal_clutter_radius_m": c::TERMINAL_CLUTTER_RADIUS_M,
-            "source": "docs/RF_CALIBRATION.md, 2026-11-22",
+            "source": "docs/RF_CALIBRATION.md, 2026-11-30",
         })
     );
 }
@@ -246,10 +252,11 @@ fn calibrated_plan_fields_change_route_and_saved_radio_identities() {
             "/rf/model_correction_db",
             json!(calibration::MODEL_CORRECTION_DB + 1.0),
         ),
-        ("/rf/endpoint_a/terminal_clutter", json!("p2108_dom")),
-        ("/rf/endpoint_b/terminal_clutter", json!("p2108_dom")),
-        ("/rf/router/terminal_clutter", json!("p2108_dom")),
-        ("/manual_routers/0/terminal_clutter", json!("p2108_dom")),
+        ("/rf/diffraction_model", json!("delta_bullington")),
+        ("/rf/endpoint_a/terminal_clutter", json!("none")),
+        ("/rf/endpoint_b/terminal_clutter", json!("none")),
+        ("/rf/router/terminal_clutter", json!("none")),
+        ("/manual_routers/0/terminal_clutter", json!("none")),
         ("/known_routers/0/terminal_clutter", json!("none")),
     ] {
         let mut changed = plan.clone();
@@ -331,9 +338,10 @@ async fn link_evaluation_uses_route_terrain_and_current_radio_settings() {
     assert!(baseline["profile"].is_null());
     assert!(baseline["los_clear"].is_boolean());
     assert!(baseline["minimum_fresnel_clearance_ratio"].is_number());
+    // Link checks certify like routes; uploaded ground counts as bare earth.
     assert_eq!(
         baseline["diffraction_model"],
-        json!(repeaternet_rf_core::calibration::DEFAULT_DIFFRACTION_MODEL)
+        json!(repeaternet_rf_core::calibration::ROUTE_MODEL_BARE_EARTH)
     );
     for direction in ["forward", "reverse"] {
         let budget = &baseline[direction];
@@ -391,6 +399,8 @@ async fn link_profile_uses_the_selected_surface_and_router_clutter_override() {
     let a = geographic(499_900.0, 6_650_000.0);
     let b = geographic(500_100.0, 6_650_000.0);
     plan["manual_routers"][0]["terminal_clutter"] = json!("p2108_dom");
+    // Only the router override decides clutter here; endpoints default to P.2108.
+    plan["rf"]["endpoint_b"] = json!({"terminal_clutter": "none"});
     let request = json!({
         "source": {"id": "M-alternative", "kind": "router", "latitude": a.latitude,
                    "longitude": a.longitude, "antenna_height_m": 3.0},
@@ -2327,7 +2337,12 @@ async fn live_coverage_reports_model_and_applies_terminal_clutter_override() {
 
     let root = tempfile::tempdir().unwrap();
     let (app, state) = app(root.path(), "");
-    let rf = crate::route_inputs::rf(&state.defaults["rf"]).unwrap();
+    // Uploaded ground files count as bare earth.
+    let rf = crate::route_inputs::rf(
+        &state.defaults["rf"],
+        crate::route_inputs::ModelContext::coverage(Default::default()),
+    )
+    .unwrap();
     let cookie = cookie(A);
     let mut payload = live_request(1_000.0, 50.0);
     payload["site"]["kind"] = json!("router");

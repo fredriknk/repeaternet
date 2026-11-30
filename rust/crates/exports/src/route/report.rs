@@ -296,7 +296,7 @@ fn render(
         write!(out, "</ul>")?;
     }
     write!(out, "</section>")?;
-    assumptions(out, rf, candidates, &links, &options)?;
+    assumptions(out, rf, &route["propagation"], candidates, &links, &options)?;
     let map = map_section(out, route, active, sites, &links, nearest, options.coverage)?;
     if let Some(coverage) = options.coverage {
         coverage.write_section(out)?;
@@ -417,9 +417,72 @@ fn render(
     Ok(())
 }
 
+fn engine_name(model: &Value) -> &'static str {
+    match model.as_str() {
+        Some("bullington") => "Bullington",
+        Some("delta_bullington") => "Delta-Bullington",
+        Some("deygout3") => "Three-edge Deygout",
+        _ => "Unavailable",
+    }
+}
+
+/// Engine, correction and data sources, recorded so a report can be reproduced.
+fn propagation_pairs(propagation: &Value) -> Vec<(&'static str, String)> {
+    if propagation.is_null() {
+        return Vec::new();
+    }
+    let automatic = propagation["diffraction_model_setting"] == "auto";
+    let ground = match propagation["ground_model"].as_str() {
+        Some("surface_model") => "surface model terrain",
+        _ => "bare-earth terrain",
+    };
+    let engine = engine_name(&propagation["diffraction_model"]);
+    let names = |key| {
+        let names = super::source_names(propagation, key);
+        if names.is_empty() {
+            "None".to_owned()
+        } else {
+            names
+        }
+    };
+    let correction = number(propagation["model_correction_db"].as_f64(), 1, " dB");
+    vec![
+        (
+            "Route diffraction engine",
+            if automatic {
+                format!("{engine} (automatic for {ground})")
+            } else {
+                engine.to_owned()
+            },
+        ),
+        (
+            "Coverage diffraction engine",
+            engine_name(&propagation["coverage_diffraction_model"]).to_owned(),
+        ),
+        ("Ground data", names("ground_sources")),
+        (
+            "Clutter source (DOM)",
+            if propagation["terminal_clutter_applied"] == true {
+                format!("{} · P.2108 terminal clutter", names("clutter_sources"))
+            } else {
+                "None · no terminal clutter".to_owned()
+            },
+        ),
+        (
+            "Model correction",
+            if propagation["model_correction_automatic"] == true {
+                format!("{correction} (calibrated)")
+            } else {
+                correction
+            },
+        ),
+    ]
+}
+
 fn assumptions(
     out: &mut dyn Write,
     rf: &Value,
+    propagation: &Value,
     candidates: &Value,
     links: &[Hop<'_>],
     options: &RouteReportOptions<'_>,
@@ -496,7 +559,10 @@ fn assumptions(
                 "Terrain resolution",
                 number(options.terrain_resolution_m, 1, " m"),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(propagation_pairs(propagation))
+        .collect::<Vec<_>>(),
     )?;
     table_start(
         out,
@@ -710,12 +776,7 @@ fn link_table(out: &mut dyn Write, links: &[Hop<'_>], primary: usize) -> Result<
 }
 
 fn budget(out: &mut dyn Write, hop: &Hop<'_>) -> Result<(), ExportError> {
-    let model = match hop.data["diffraction_model"].as_str() {
-        Some("bullington") => "Bullington",
-        Some("delta_bullington") => "Delta-Bullington",
-        Some("deygout3") => "Three-edge Deygout",
-        _ => "Unavailable",
-    };
+    let model = engine_name(&hop.data["diffraction_model"]);
     write!(out, "<p>Diffraction model · {model}</p>")?;
     table_start(
         out,

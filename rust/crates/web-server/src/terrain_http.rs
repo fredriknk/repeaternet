@@ -41,6 +41,23 @@ pub struct TerrainContext {
 }
 
 impl TerrainContext {
+    /// Sources of the route terrain, plus supplemental terrain when captured.
+    pub fn provenance(&self) -> crate::catalog::TerrainProvenance {
+        let route = self.route.provenance(&self.directory);
+        match &self.supplemental {
+            Some(files) => route.merge(files.provenance(&self.directory)),
+            None => route,
+        }
+    }
+
+    pub fn coverage_model(&self) -> crate::route_inputs::ModelContext {
+        crate::route_inputs::ModelContext::coverage(self.provenance().ground)
+    }
+
+    pub fn route_model(&self) -> crate::route_inputs::ModelContext {
+        crate::route_inputs::ModelContext::route(self.provenance().ground)
+    }
+
     pub fn capture(
         app: &AppState,
         key: &str,

@@ -286,7 +286,7 @@ fn compute(
 ) -> ApiResult<Value> {
     let (terrain, revision) = coverage_http::open_coverage_terrain(&inputs.context)?;
     let transform = Transformer::new(terrain.crs()).map_err(terrain_invalid)?;
-    let rf = route_inputs::rf(&inputs.radio["rf"])?;
+    let rf = route_inputs::rf(&inputs.radio["rf"], inputs.context.coverage_model())?;
     for source in &mut inputs.sources {
         source
             .sample_terminal_clutter(&terrain)

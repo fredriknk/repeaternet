@@ -13,7 +13,7 @@ use std::{
 use repeaternet_coverage::CoverageMetricsCache;
 use repeaternet_optimizer::{LinkMetricsCache, ROUTE_MODEL_VERSION};
 use repeaternet_project_store::{Project, ProjectStore};
-use repeaternet_rf_core::calibration;
+use repeaternet_rf_core::calibration::{self, GroundModel, ModelUse};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
@@ -129,22 +129,34 @@ pub(crate) fn dashboard_defaults() -> Value {
         .expect("embedded dashboard defaults are valid JSON");
     // Null placeholders in the embedded JSON are filled from the RF model.
     let rf = &mut defaults["rf"];
-    rf["diffraction_model"] = json!(calibration::DEFAULT_DIFFRACTION_MODEL);
+    // "auto" and null pick the calibrated engine and correction for the terrain.
+    rf["diffraction_model"] = json!("auto");
     rf["obstacle_surface"] = json!(calibration::DEFAULT_OBSTACLE_SURFACE);
-    rf["model_correction_db"] = json!(calibration::MODEL_CORRECTION_DB);
+    rf["model_correction_db"] = Value::Null;
     rf["k_factor"] = json!(calibration::K_FACTOR);
     for role in ["endpoint_a", "endpoint_b", "router"] {
         rf[role]["terminal_clutter"] = json!(calibration::DEFAULT_TERMINAL_CLUTTER);
     }
     defaults["candidates"]["final_sample_step_m"] = json!(calibration::CERTIFICATION_MAX_STEP_M);
+    let engines = |ground| {
+        json!({
+            "route": calibration::calibrated_diffraction_model(ground, ModelUse::RouteCertification),
+            "coverage": calibration::calibrated_diffraction_model(ground, ModelUse::Coverage),
+            "model_correction_db": calibration::calibrated_model_correction_db(ground),
+        })
+    };
     defaults["calibration"] = json!({
         "model_correction_db": calibration::MODEL_CORRECTION_DB,
+        "engines": {
+            "bare_earth": engines(GroundModel::BareEarth),
+            "surface_model": engines(GroundModel::SurfaceModel),
+        },
         "new_site_sigma_db": calibration::NEW_SITE_SIGMA_DB,
         "time_variability_sigma_db": calibration::TIME_VARIABILITY_SIGMA_DB,
         "certification_max_step_m": calibration::CERTIFICATION_MAX_STEP_M,
         "coarse_step_allowance_db": calibration::COARSE_STEP_ALLOWANCE_DB,
         "terminal_clutter_radius_m": calibration::TERMINAL_CLUTTER_RADIUS_M,
-        "source": "docs/RF_CALIBRATION.md, 2026-11-22",
+        "source": "docs/RF_CALIBRATION.md, 2026-11-30",
     });
     defaults
 }
@@ -443,6 +455,57 @@ fn write_ascii_string(output: &mut String, value: &str) {
     }
 }
 
+/// Terrain sources behind a prediction, used to pick the calibrated engine and
+/// to tell people which ground and clutter data a result used.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TerrainProvenance {
+    pub ground: GroundModel,
+    pub dtm_sources: Vec<String>,
+    pub dom_sources: Vec<String>,
+    pub dtm_uploaded: bool,
+    pub dom_uploaded: bool,
+    pub has_dom: bool,
+}
+
+impl TerrainProvenance {
+    pub fn merge(mut self, other: Self) -> Self {
+        if other.ground == GroundModel::SurfaceModel {
+            self.ground = GroundModel::SurfaceModel;
+        }
+        for (mine, theirs) in [
+            (&mut self.dtm_sources, other.dtm_sources),
+            (&mut self.dom_sources, other.dom_sources),
+        ] {
+            for name in theirs {
+                if !mine.contains(&name) {
+                    mine.push(name);
+                }
+            }
+        }
+        self.dtm_uploaded |= other.dtm_uploaded;
+        self.dom_uploaded |= other.dom_uploaded;
+        self.has_dom |= other.has_dom;
+        self
+    }
+
+    /// People's names for the surface data used for terminal clutter.
+    pub fn clutter_sources(&self) -> Vec<String> {
+        let mut names = self.dom_sources.clone();
+        if self.dom_uploaded {
+            names.push("Uploaded surface files".into());
+        }
+        names
+    }
+
+    pub fn ground_sources(&self) -> Vec<String> {
+        let mut names = self.dtm_sources.clone();
+        if self.dtm_uploaded {
+            names.push("Uploaded ground files".into());
+        }
+        names
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TerrainFiles {
     dtm: Vec<PathBuf>,
@@ -549,6 +612,42 @@ impl TerrainFiles {
             }
         }
         sources.into_values().collect()
+    }
+
+    /// Where the ground and surface files came from. Uploaded files have no
+    /// `sources.json` and sit directly in the project's `dtm/` and `dom/`.
+    pub fn provenance(&self, project: &Path) -> TerrainProvenance {
+        use repeaternet_providers::sources::Product;
+        let uploaded = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .any(|path| path.parent().and_then(Path::parent) == Some(Path::new("")))
+        };
+        let sources = self.sources(project);
+        let names = |product| {
+            let mut names: Vec<_> = sources
+                .iter()
+                .filter(|source| source.product == product)
+                .map(|source| source.name.clone())
+                .collect();
+            names.dedup();
+            names
+        };
+        TerrainProvenance {
+            ground: if sources
+                .iter()
+                .any(|source| source.product == Product::Dtm && source.surface_model)
+            {
+                GroundModel::SurfaceModel
+            } else {
+                GroundModel::BareEarth
+            },
+            dtm_sources: names(Product::Dtm),
+            dom_sources: names(Product::Dom),
+            dtm_uploaded: uploaded(&self.dtm),
+            dom_uploaded: uploaded(&self.dom),
+            has_dom: !self.dom.is_empty(),
+        }
     }
 
     pub fn fingerprint(&self, project: &Path, supplemental: Option<&Self>) -> Option<Value> {
