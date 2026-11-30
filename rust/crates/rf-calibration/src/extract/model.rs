@@ -186,6 +186,7 @@ pub(super) struct Group {
     pub flags: BTreeSet<&'static str>,
     pub detection: Option<Detection>,
     pub opportunity_ms: Option<i64>,
+    pub witness_sources: Vec<String>,
 }
 
 pub(super) struct Source {
@@ -225,33 +226,41 @@ impl Source {
         sample: Sample,
         flags: &[&'static str],
     ) {
-        debug_assert_ne!(tx, rx);
-        let a = self.nodes.get(tx).expect("transmitter was registered");
-        let b = self.nodes.get(rx).expect("receiver was registered");
-        let (Some(tx_position), Some(rx_position)) = (
-            a.position(sample.ms, self.meshtastic),
-            b.position(sample.ms, self.meshtastic),
-        ) else {
+        let Some(mut sample_flags) = self.sample_flags(tx, rx, sample.ms) else {
             self.count("receptions_missing_position");
             return;
         };
-        let mismatch = a
-            .metadata(sample.ms)
-            .radio
-            .zip(b.metadata(sample.ms).radio)
-            .is_some_and(|(tx, rx)| quality::radio_mismatch(tx, rx));
         let group = self
             .links
             .entry((tx.to_owned(), rx.to_owned(), evidence))
             .or_default();
         group.flags.extend(flags);
-        if mismatch {
-            group.flags.insert("radio_mismatch");
-        }
-        if quality::distance(tx_position.point, rx_position.point) > 300_000.0 {
-            group.flags.insert("over_300km");
-        }
+        group.flags.append(&mut sample_flags);
         group.samples.push(sample);
+    }
+
+    pub fn sample_flags(&self, tx: &str, rx: &str, ms: i64) -> Option<BTreeSet<&'static str>> {
+        debug_assert_ne!(tx, rx);
+        let a = self.nodes.get(tx)?;
+        let b = self.nodes.get(rx)?;
+        let tx_position = a.position(ms, self.meshtastic)?;
+        let rx_position = b.position(ms, self.meshtastic)?;
+        let mut flags = BTreeSet::new();
+        if a.metadata(ms)
+            .radio
+            .zip(b.metadata(ms).radio)
+            .is_some_and(|(tx, rx)| quality::radio_mismatch(tx, rx))
+        {
+            flags.insert("radio_mismatch");
+        }
+        let distance = quality::distance(tx_position.point, rx_position.point);
+        if !self.meshtastic && distance > 100_000.0 {
+            flags.insert("over_100km");
+        }
+        if distance > 300_000.0 {
+            flags.insert("over_300km");
+        }
+        Some(flags)
     }
 
     pub fn records(
@@ -345,6 +354,7 @@ impl Source {
                         schema: SCHEMA_VERSION,
                         link_id: format!("{}:{tx}>{rx}:{}", self.id, evidence.as_str()),
                         source: self.id.clone(),
+                        witness_sources: group.witness_sources.clone(),
                         evidence: *evidence,
                         region: if coverage.contains(tx_position.point)
                             && coverage.contains(rx_position.point)

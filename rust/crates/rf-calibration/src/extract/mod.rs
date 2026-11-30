@@ -1,6 +1,7 @@
 //! Build the measured-link dataset from capture snapshots.
 
 mod corescope;
+mod corescope_events;
 mod corescope_hops;
 mod meshtastic;
 mod model;
@@ -62,6 +63,7 @@ pub fn run(snapshots: &Path, dataset: &Path) -> Result<()> {
         .context("snapshot directory has no parent")?;
     let salt = privacy::load_salt(work)?;
     let mut sources = Vec::new();
+    let mut core_captures = Vec::new();
     let mut paths = Vec::new();
     for entry in entries {
         let entry = entry?;
@@ -79,31 +81,39 @@ pub fn run(snapshots: &Path, dataset: &Path) -> Result<()> {
         if !name.ends_with(".sqlite3") {
             continue;
         }
-        let read = if name.starts_with("corescope-capture") {
-            corescope::read
-        } else if name.starts_with("meshtastic-capture-") {
-            meshtastic::read
-        } else {
+        let core = name.starts_with("corescope-capture");
+        if !core && !name.starts_with("meshtastic-capture-") {
             notes.push(if name == "sondehub-import.sqlite3" {
                 "SondeHub snapshot omitted from this terrestrial measured-link dataset."
             } else {
                 "An unrecognized SQLite snapshot was omitted."
             });
             continue;
-        };
+        }
         let db = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("open snapshot {name} read-only"))?;
-        let source = read(&db, &salt).with_context(|| format!("extract snapshot {name}"))?;
+        let source_id = if core {
+            let capture =
+                corescope::read(&db, &salt).with_context(|| format!("extract snapshot {name}"))?;
+            let id = capture.source.id.clone();
+            core_captures.push(capture);
+            id
+        } else {
+            let source =
+                meshtastic::read(&db, &salt).with_context(|| format!("extract snapshot {name}"))?;
+            let id = source.id.clone();
+            sources.push(source);
+            id
+        };
         ensure!(
-            source_ids.insert(source.id.clone()),
-            "multiple snapshots for capture source {}",
-            source.id
+            source_ids.insert(source_id.clone()),
+            "multiple snapshots for capture source {source_id}"
         );
-        sources.push(source);
     }
+    sources.extend(corescope::pool(core_captures));
     ensure!(
         !sources.is_empty(),
         "no CoreScope or Meshtastic snapshots found"
