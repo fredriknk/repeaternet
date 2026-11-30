@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use geo::{Area, BooleanOps, BoundingRect, Contains, MultiPolygon, Validation};
+use geo::{Area, BooleanOps, BoundingRect, Contains, Intersects, MultiPolygon, Validation};
 use repeaternet_terrain::{
     write_elevation_tiff, Bounds, GeoTiff, LonLat, Point, SourceRaster, TerrainCrs, Transformer,
 };
@@ -38,7 +38,6 @@ use super::{
 pub(super) const PROVIDER: &str = "Terrain source";
 const MIB: f64 = 1024.0 * 1024.0;
 const SAMPLE_BATCH: usize = 32_768;
-const DOM_UNAVAILABLE: &str = "No surface terrain source covers this area";
 
 pub type DownloadCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -134,7 +133,8 @@ pub struct SourcePlan {
     choice: SourceChoice,
     requested_resolution_m: f64,
     missing_area_km2: Option<f64>,
-    dom_unavailable_reason: Option<&'static str>,
+    dom_unavailable_reason: Option<String>,
+    dom_uncovered_pixels: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,11 +153,12 @@ pub struct SourceEstimate {
     pub available_disk_mib: f64,
     pub cache_hits: usize,
     pub cache_total: usize,
-    pub include_dom: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_area_km2: Option<f64>,
     pub sources: Vec<EstimateSource>,
-    pub dom_unavailable_reason: Option<&'static str>,
+    pub dom_unavailable_reason: Option<String>,
+    pub dom_source_name: Option<String>,
+    pub dom_uncovered_pixels: Option<u64>,
     pub uncovered_area_km2: f64,
     pub warnings: Vec<String>,
     pub registry_fingerprint: String,
@@ -251,7 +252,6 @@ impl TerrainDownloader {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn plan_download(
         &self,
         crs: TerrainCrs,
@@ -259,7 +259,6 @@ impl TerrainDownloader {
         requested: f64,
         area: DownloadArea<'_>,
         options: PlanOptions,
-        include_dom: bool,
         choice: SourceChoice,
     ) -> Result<SourcePlan> {
         self.registry.check_choice(&choice)?;
@@ -273,17 +272,12 @@ impl TerrainDownloader {
                 choice.source
             )));
         }
-        let (dom, dom_unavailable_reason) = if include_dom {
-            let mut dom = common.clone();
-            self.retain_covered(&transform, Product::Dom, &choice, &mut dom)?;
-            if dom.tiles.is_empty() {
-                (None, Some(DOM_UNAVAILABLE))
-            } else {
-                (Some(dom), None)
-            }
+        let (dom, dom_uncovered_pixels) = if choice.wants_dom() {
+            self.plan_dom(&transform, &choice, common.clone())?
         } else {
             (None, None)
         };
+        let dom_unavailable_reason = self.registry.dom_unavailable_reason(&choice, dom.is_none());
         Ok(SourcePlan {
             dtm: Some(common.clone()),
             dom,
@@ -292,6 +286,7 @@ impl TerrainDownloader {
             requested_resolution_m: requested,
             missing_area_km2: None,
             dom_unavailable_reason,
+            dom_uncovered_pixels,
         })
     }
 
@@ -304,6 +299,7 @@ impl TerrainDownloader {
         choice: SourceChoice,
     ) -> Result<SourcePlan> {
         self.registry.check_choice(&choice)?;
+        let missing_dom = missing_dom.filter(|_| choice.wants_dom());
         if !missing_dtm.is_valid() || missing_dom.is_some_and(|geometry| !geometry.is_valid()) {
             return Err(invalid("Missing terrain geometry must be valid"));
         }
@@ -317,6 +313,7 @@ impl TerrainDownloader {
             requested_resolution_m: resolution,
             missing_area_km2: Some(area / 1_000_000.0),
             dom_unavailable_reason: None,
+            dom_uncovered_pixels: None,
         };
         if area <= 0.0 {
             return Ok(result);
@@ -351,12 +348,11 @@ impl TerrainDownloader {
             dom.tiles
                 .retain(|tile| intersects_tile(missing_dom, tile.bounds, false));
             let needed = !dom.tiles.is_empty();
-            self.retain_covered(&transform, Product::Dom, &result.choice, &mut dom)?;
-            if !dom.tiles.is_empty() {
-                result.dom = Some(dom);
-            } else if needed {
-                result.dom_unavailable_reason = Some(DOM_UNAVAILABLE);
-            }
+            (result.dom, result.dom_uncovered_pixels) =
+                self.plan_dom(&transform, &result.choice, dom)?;
+            result.dom_unavailable_reason = self
+                .registry
+                .dom_unavailable_reason(&result.choice, needed && result.dom.is_none());
         }
         result.common = Some(common);
         Ok(result)
@@ -420,22 +416,46 @@ impl TerrainDownloader {
         Ok((plan, dtm_covers))
     }
 
-    fn retain_covered(
+    fn plan_dom(
         &self,
         transform: &Transformer,
-        product: Product,
         choice: &SourceChoice,
-        plan: &mut DownloadPlan,
-    ) -> Result<()> {
+        mut plan: DownloadPlan,
+    ) -> Result<(Option<DownloadPlan>, Option<u64>)> {
         let mut selected = Vec::new();
+        let mut uncovered = 0.0;
         for tile in plan.tiles.iter().copied() {
             let footprint = tile_footprint(transform, tile.bounds)?;
-            if !self.registry.rank(product, &footprint, choice).is_empty() {
+            let ranked = self.registry.rank(Product::Dom, &footprint, choice);
+            if choice.dom_pin().is_some() {
+                uncovered += tile.pixel_count() as f64
+                    * self.uncovered_share(Product::Dom, &footprint, &ranked);
+            }
+            if !ranked.is_empty() {
                 selected.push(tile);
             }
         }
         plan.tiles = selected;
-        Ok(())
+        Ok((
+            (!plan.tiles.is_empty()).then_some(plan),
+            choice.dom_pin().map(|_| uncovered.round() as u64),
+        ))
+    }
+
+    fn uncovered_share(
+        &self,
+        product: Product,
+        footprint: &MultiPolygon<f64>,
+        ranked: &[&TerrainProvider],
+    ) -> f64 {
+        let area = footprint.unsigned_area();
+        if area <= 0.0 || ranked.iter().any(|p| ProviderRegistry::global_coverage(p)) {
+            return 0.0;
+        }
+        let remainder = ranked.iter().fold(footprint.clone(), |remaining, p| {
+            remaining.difference(&self.registry.coverage_geometry(p, product))
+        });
+        (remainder.unsigned_area() / area).clamp(0.0, 1.0)
     }
 
     pub fn estimate(
@@ -465,7 +485,7 @@ impl TerrainDownloader {
             for &tile in &grid.tiles {
                 let footprint = tile_footprint(&transform, tile.bounds)?;
                 let ranked = self.registry.rank(product, &footprint, &plan.choice);
-                let prepared = prepare_sources(&ranked, product);
+                let prepared = prepare_sources(&self.registry, &ranked, product);
                 let cache = self.composed_path(crs, product, tile, &prepared);
                 cache_total += 1;
                 if cache.is_file() && validate_composed(&cache, crs, tile, &context).is_ok() {
@@ -483,19 +503,9 @@ impl TerrainDownloader {
                         })
                         .tiles += 1;
                 }
-                if product == Product::Dtm
-                    && !ranked
-                        .iter()
-                        .any(|p| matches!(p.coverage, Coverage::Global))
-                {
-                    let area = footprint.unsigned_area();
-                    if area > 0.0 {
-                        let remainder = ranked.iter().fold(footprint, |remaining, p| {
-                            remaining.difference(&p.coverage.geometry())
-                        });
-                        uncovered +=
-                            tile.area_km2() * (remainder.unsigned_area() / area).clamp(0.0, 1.0);
-                    }
+                if product == Product::Dtm {
+                    uncovered +=
+                        tile.area_km2() * self.uncovered_share(product, &footprint, &ranked);
                 }
             }
         }
@@ -508,6 +518,11 @@ impl TerrainDownloader {
                 .then(b.tiles.cmp(&a.tiles))
                 .then(a.source.id.cmp(&b.source.id))
         });
+        let primary = sources
+            .iter()
+            .find(|source| source.source.product == Product::Dom)
+            .and_then(|source| self.registry.provider(&source.source.id).ok());
+        let dom_source_name = self.registry.dom_source_name(&plan.choice, primary);
         Ok(SourceEstimate {
             crs: crs.to_string(),
             summary: common.map_or_else(
@@ -532,10 +547,11 @@ impl TerrainDownloader {
             available_disk_mib: fs2::available_space(directory)? as f64 / MIB,
             cache_hits,
             cache_total,
-            include_dom: plan.dom.is_some(),
             missing_area_km2: plan.missing_area_km2,
             sources,
-            dom_unavailable_reason: plan.dom_unavailable_reason,
+            dom_unavailable_reason: plan.dom_unavailable_reason.clone(),
+            dom_source_name,
+            dom_uncovered_pixels: plan.dom_uncovered_pixels,
             uncovered_area_km2: uncovered,
             warnings: warnings.into_iter().collect(),
             registry_fingerprint: self.fingerprint().into(),
@@ -562,7 +578,7 @@ impl TerrainDownloader {
             context.check()?;
             let footprint = tile_footprint(&transform, tile.bounds)?;
             let ranked = self.registry.rank(product, &footprint, choice);
-            let sources = prepare_sources(&ranked, product);
+            let sources = prepare_sources(&self.registry, &ranked, product);
             let path = self.composed_path(crs, product, tile, &sources);
             let key = path.to_string_lossy();
             let _slot = gate(&key, 1, &context)?;
@@ -751,6 +767,39 @@ impl TerrainDownloader {
         })?;
         let resolution = tile_resolution(tile);
         match source.definition {
+            ProductDefinition::Local(local) => {
+                let inventory = self.registry.inventory(&local.directory)?;
+                let footprint = tile_footprint(target, tile.bounds)?;
+                let mut remaining = indexes.to_vec();
+                for file in inventory
+                    .files
+                    .iter()
+                    .filter(|file| file.footprint.intersects(&footprint))
+                {
+                    context.check()?;
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let raster = file.raster(resolution, at.latitude)?;
+                    let start = storage.samples.len();
+                    storage.sample(&raster, &remaining, locations, context)?;
+                    file.check()?;
+                    // Keep only successful samples and let subsequent files fill gaps.
+                    let mut next = Vec::new();
+                    let mut valid_end = start;
+                    for i in start..storage.samples.len() {
+                        let (index, value) = storage.samples[i];
+                        if value.is_finite() {
+                            storage.samples[valid_end] = (index, value);
+                            valid_end += 1;
+                        } else {
+                            next.push(index);
+                        }
+                    }
+                    storage.samples.truncate(valid_end);
+                    remaining = next;
+                }
+            }
             ProductDefinition::Wcs(wcs) => {
                 let raster = wcs::Fetch {
                     client: &self.client,
@@ -838,6 +887,7 @@ impl TerrainDownloader {
             let choice = SourceChoice {
                 source: id.into(),
                 fallback: false,
+                ..SourceChoice::default()
             };
             let area = MultiPolygon(vec![super::schema::rectangle([
                 at.longitude - 1e-8,
@@ -862,7 +912,7 @@ impl TerrainDownloader {
             };
             let locations = tile_points(&transform, tile, &context)?;
             let indexes: Vec<_> = (0..locations.len()).collect();
-            let sources = prepare_sources(&[provider], product);
+            let sources = prepare_sources(&self.registry, &[provider], product);
             let mut storage = SampleStorage::default();
             self.sample_provider(
                 &sources[0],
@@ -940,7 +990,11 @@ struct Prepared<'a> {
     hash: String,
 }
 
-fn prepare_sources<'a>(ranked: &[&'a TerrainProvider], product: Product) -> Vec<Prepared<'a>> {
+fn prepare_sources<'a>(
+    registry: &ProviderRegistry,
+    ranked: &[&'a TerrainProvider],
+    product: Product,
+) -> Vec<Prepared<'a>> {
     ranked
         .iter()
         .filter_map(|&provider| {
@@ -964,6 +1018,13 @@ fn prepare_sources<'a>(ranked: &[&'a TerrainProvider], product: Product) -> Vec<
                 }
                 Ok(headers)
             })();
+            let inventory = match definition {
+                ProductDefinition::Local(local) => registry
+                    .inventory(&local.directory)
+                    .ok()
+                    .map(|listing| &listing.hash),
+                _ => None,
+            };
             let fetch = (
                 &provider.kind,
                 definition,
@@ -975,6 +1036,9 @@ fn prepare_sources<'a>(ranked: &[&'a TerrainProvider], product: Product) -> Vec<
             );
             let mut fingerprint = serde_json::to_vec(&fetch).expect("fetch fields serialize");
             fingerprint.push(u8::from(headers.is_ok()));
+            if let Some(inventory) = inventory {
+                fingerprint.extend(inventory.as_bytes());
+            }
             Some(Prepared {
                 provider,
                 definition,

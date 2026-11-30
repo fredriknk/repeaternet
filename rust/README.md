@@ -122,17 +122,20 @@ server-wide and one per workspace.
 | `POST /api/terrain/{kind}` | One multipart `file` of up to 512 MiB. `kind` is `dtm` or `dom`. Validates metadata, elevation blocks and internal mask blocks. Returns `{name, bounds}`, with bounds in latitude/longitude order. Invalidates the route and clears supplemental terrain on success. |
 | `DELETE /api/terrain/{kind}` | For `dtm` or `dom`, clears that product from route terrain and clears supplemental terrain. Invalidates the route and returns an acknowledgement. |
 | `POST /api/terrain/coverage` | Takes endpoints, candidate settings and router inputs for readiness. Returns `covered`, `uncovered_sites`, `line_gaps`, DTM and DOM outlines, and `surface_available`. Query `route_only=true` excludes supplemental terrain. |
-| `POST /api/terrain/estimate` | Takes endpoints, eligible fixed sites, candidate settings and optional `terrain: {requested_resolution_m, auto_resolution, include_dom}` (defaults 10 m, true, true). Returns Kartverket tile counts, effective resolution, expected cache hits, transfer and disk estimates. |
+| `POST /api/terrain/estimate` | Takes endpoints, eligible fixed sites, candidate settings and optional `terrain: {requested_resolution_m, auto_resolution, source, fallback, dom_source}`. Defaults are 10 m, true, `"auto"`, true and `"auto"`. The clutter source also accepts `"none"` or an enabled provider ID offering DOM. Returns source attribution, tile counts, effective resolution, estimated coverage gaps, cache hits, transfer and disk estimates. |
 | `POST /api/terrain/prepare` | Same inputs as the estimate. Returns job status with a terrain estimate. Poll `job` in `/api/state` for progress and `terrain_ready`. Use `POST /api/cancel` to cancel. The dashboard submits route search separately after readiness. |
-| `POST /api/coverage/terrain/estimate` | Takes the coverage request below or `{live: {sites: [{latitude, longitude}, …], radius_m}, terrain?, registry_fingerprint?}`. The live form uses the union of circles around 1 to 256 sites in the installed route terrain CRS, with a radius of 1,000 to 80,000 m. Returns supplemental tile and storage estimates after subtracting installed footprints independently for DTM and DOM. Includes DOM when route DOM is installed. |
+| `POST /api/coverage/terrain/estimate` | Takes the coverage request below or `{live: {sites: [{latitude, longitude}, …], radius_m}, terrain?, registry_fingerprint?}`. The live form uses the union of circles around 1 to 256 sites in the installed route terrain CRS, with a radius of 1,000 to 80,000 m. Returns supplemental tile and storage estimates after subtracting installed footprints independently for DTM and DOM. Uses the project clutter selection when route DOM is installed or a DOM source is pinned. |
 | `POST /api/coverage/terrain/prepare` | Same inputs. Returns a job to poll under `coverage_terrain_job` in `/api/state`, or a complete status with a null job ID if no download is needed. |
 | `POST /api/coverage/terrain/{id}/cancel` | Signals cancellation of the matching active supplemental download and returns `{ok:true}`. |
+| `GET /api/data-sources/{id}/files?product=dom` | Lists a custom local product's GeoTIFFs with name, bytes, CRS, resolution and WGS84 bounds `[west, south, east, north]`. Also accepts `product=dtm`. |
+| `POST /api/data-sources/{id}/files?product=dom` | Stages and validates one multipart `file` of up to 512 MiB. The original GeoTIFF filename must be unique in the product directory. |
+| `DELETE /api/data-sources/{id}/files/{name}?product=dom` | Removes the named GeoTIFF from a custom local product. |
 
 The [terrain crate guide](crates/terrain/README.md) lists GeoTIFF and CRS
 support. Tiles in a mosaic use one CRS. Route readiness samples required sites
 separately from gaps along the endpoint line. Certification checks the terrain
 along each RF link. Coverage reads route terrain first, followed by
-supplemental terrain. Kartverket preparation stages requested products before
+supplemental terrain. Terrain preparation stages requested products before
 publishing a generation. Failed or cancelled transfers can leave reusable
 validated tiles in the shared cache.
 

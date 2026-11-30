@@ -165,59 +165,20 @@ pub(crate) async fn upload_bounded(
     limit: usize,
 ) -> ApiResult<Json<Value>> {
     let kind = kind(product)?;
-    let mut form =
-        multipart.map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.body_text()))?;
     let (context, staged, admission) = workspace
         .clone()
         .run(app.clone(), |app, key, session| {
             ensure_idle(session)?;
-            let busy = |_| {
-                ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "Terrain uploads are busy; retry shortly",
-                )
-            };
-            let local = session.upload.clone().try_acquire_owned().map_err(busy)?;
-            let global = app.uploads.clone().try_acquire_owned().map_err(busy)?;
+            let admission = admit_upload(app, session)?;
             let context = TerrainContext::capture(app, key, session, false)?;
             let staged = tempfile::Builder::new()
                 .prefix(".terrain-upload-")
                 .tempfile_in(&context.directory)
                 .map_err(ApiError::internal)?;
-            Ok((context, staged, (local, global)))
+            Ok((context, staged, admission))
         })
         .await?;
-    let (file, staged) = staged.into_parts();
-    let mut file = tokio::fs::File::from_std(file);
-    let mut found = false;
-    let mut size = 0;
-    while let Some(mut field) = form.next_field().await.map_err(multipart_error)? {
-        if field.name() != Some("file") || field.file_name().is_none() {
-            continue;
-        }
-        if found {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Upload one terrain tile at a time",
-            ));
-        }
-        found = true;
-        while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
-            size += chunk.len();
-            if size > limit {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "Tile exceeds 512 MiB",
-                ));
-            }
-            file.write_all(&chunk).await.map_err(ApiError::internal)?;
-        }
-    }
-    if !found {
-        return Err(ApiError::invalid("Field required: file"));
-    }
-    file.sync_all().await.map_err(ApiError::internal)?;
-    drop(file);
+    let (staged, _) = stage_tile_upload(staged, multipart, limit).await?;
 
     let (staged, bounds, admission) = tokio::task::spawn_blocking(move || {
         let (staged, bounds) = validate_upload(staged)?;
@@ -246,6 +207,64 @@ pub(crate) async fn upload_bounded(
             Ok(Json(json!({"name": name, "bounds": bounds})))
         })
         .await
+}
+
+pub(crate) fn admit_upload(
+    app: &AppState,
+    session: &Session,
+) -> ApiResult<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+)> {
+    let busy = |_| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Terrain uploads are busy; retry shortly",
+        )
+    };
+    let local = session.upload.clone().try_acquire_owned().map_err(busy)?;
+    let global = app.uploads.clone().try_acquire_owned().map_err(busy)?;
+    Ok((local, global))
+}
+
+pub(crate) async fn stage_tile_upload(
+    staged: tempfile::NamedTempFile,
+    multipart: Result<Multipart, MultipartRejection>,
+    limit: usize,
+) -> ApiResult<(TempPath, String)> {
+    let mut form =
+        multipart.map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.body_text()))?;
+    let (file, staged) = staged.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let mut name = None;
+    let mut size = 0;
+    while let Some(mut field) = form.next_field().await.map_err(multipart_error)? {
+        if field.name() != Some("file") || field.file_name().is_none() {
+            continue;
+        }
+        if name.is_some() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Upload one terrain tile at a time",
+            ));
+        }
+        name = field.file_name().map(str::to_owned);
+        while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+            size += chunk.len();
+            if size > limit {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Tile exceeds 512 MiB",
+                ));
+            }
+            file.write_all(&chunk).await.map_err(ApiError::internal)?;
+        }
+    }
+    let name = name.ok_or_else(|| ApiError::invalid("Field required: file"))?;
+    file.sync_all().await.map_err(ApiError::internal)?;
+    drop(file);
+
+    Ok((staged, name))
 }
 
 pub(crate) fn create_plain_directory(path: &FsPath) -> ApiResult<()> {

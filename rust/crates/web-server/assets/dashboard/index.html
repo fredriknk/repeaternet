@@ -181,15 +181,17 @@
           <p>Download elevation for your route from the best available source, or upload your own files.</p>
           <div class="terrain-tools">
             <label>Terrain source<select id="terrain-source" data-map-edit><option value="auto">Automatic · best available</option></select></label>
+            <label>Clutter source (DOM)<select id="terrain-dom-source" data-map-edit aria-describedby="terrain-dom-hint terrain-dom-error"><option value="auto">Automatic · best available</option><option value="none">None · no terminal clutter</option></select></label>
+            <p id="terrain-dom-hint" class="hint">Surface elevations estimate terminal clutter from trees and buildings around sites. By default, diffraction uses ground terrain.</p>
+            <p id="terrain-dom-error" class="field-error" hidden></p>
+            <p id="terrain-dom-note" class="hint" role="status" hidden></p>
             <p id="terrain-source-preview" class="hint" role="status" hidden></p>
             <label id="terrain-fallback-label" class="check-line" hidden><input id="terrain-fallback" type="checkbox" data-map-edit checked> Fill gaps from other sources</label>
             <details><summary>Download options</summary>
-            <p class="hint">Smaller grid cells capture finer terrain and require a larger download. Include surface terrain to account for trees and buildings.</p>
+            <p class="hint">Smaller grid cells capture finer terrain and require a larger download.</p>
             <label>Requested resolution · m<input id="terrain-resolution" type="number" min="1" max="1000" step="1" value="10" aria-describedby="terrain-resolution-error"></label>
             <p id="terrain-resolution-error" class="field-error" hidden></p>
             <label class="check-line"><input id="terrain-auto" type="checkbox" checked> Coarsen automatically to stay within the pixel budget</label>
-            <label class="check-line"><input id="terrain-dom" type="checkbox" aria-describedby="terrain-dom-note"> Also download surface terrain</label>
-            <p id="terrain-dom-note" class="hint" role="status" hidden></p>
             </details>
             <button id="estimate-terrain" class="wide-button">Estimate terrain</button>
             <div id="terrain-estimate" hidden><p id="terrain-estimate-copy" class="hint" role="status"></p><div id="terrain-estimate-detail"></div><button id="prepare-terrain" class="wide-button" hidden>Prepare terrain</button></div>

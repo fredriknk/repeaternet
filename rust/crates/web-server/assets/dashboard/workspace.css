@@ -131,8 +131,11 @@ header { height: 68px; padding-inline: clamp(14px, 2vw, 28px); }
 .terrain-estimate-sources { margin: 8px 0; padding-left: 20px; font-size: 13px; }
 .terrain-estimate-sources li { margin-bottom: 6px; overflow-wrap: anywhere; }
 .terrain-estimate-sources small { display: block; color: var(--muted); font-size: 12px; }
-#terrain-source { width: 100%; min-width: 0; }
-.terrain-tools label:has(#terrain-source) { font-size: 13px; color: var(--text); }
+#terrain-source, #terrain-dom-source { width: 100%; min-width: 0; min-height: 36px; font-size: 13px; }
+.terrain-tools label:has(#terrain-source, #terrain-dom-source) { font-size: 13px; color: var(--text); }
+.source-file-panel { overflow-wrap: anywhere; }
+.source-file-panel button { font-size: 13px; }
+.source-file-panel .field-error { flex-basis: 100%; }
 @media (max-width: 650px) {
   #data-sources-dialog { padding: 16px; }
   .data-sources-heading { top: -16px; margin: -16px -16px 0; padding: 12px 16px; gap: 8px; }
@@ -140,7 +143,7 @@ header { height: 68px; padding-inline: clamp(14px, 2vw, 28px); }
   .data-sources-heading button, .source-row-actions button,
   #data-source-editor select, #data-source-editor input:not([type="checkbox"]),
   #data-source-editor summary { min-height: 44px; }
-  #data-source-editor .check-line, #terrain-fallback-label, #terrain-source { min-height: 44px; }
+  #data-source-editor .check-line, #terrain-fallback-label, #terrain-source, #terrain-dom-source { min-height: 44px; }
 }
 .danger-button { color: #fff !important; background: var(--state-error) !important; border-color: var(--state-error) !important; }
 main {

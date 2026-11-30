@@ -1,23 +1,29 @@
-use std::sync::Arc;
+use std::{fs, sync::Arc};
 
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Multipart, Path, Query, State, multipart::MultipartRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use repeaternet_providers::{
     shared_cache_directory,
-    sources::{ProviderRegistry, TerrainDownloader, ValidationIssue},
+    sources::{
+        Product, ProviderRegistry, TerrainDownloader, ValidationIssue, linked,
+        valid_local_filename, validate_local_upload,
+    },
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     api::{ApiError, ApiResult, ObjectBody, Workspace},
     catalog::AppState,
     provider_http, route_inputs,
-    terrain_http::terrain_invalid,
+    terrain_http::{
+        UPLOAD_LIMIT, admit_upload, create_plain_directory, stage_tile_upload, terrain_invalid,
+    },
 };
 
 fn decode(body: &[u8]) -> Result<Value, Vec<ValidationIssue>> {
@@ -115,4 +121,119 @@ pub async fn preview(
     ObjectBody(body): ObjectBody,
 ) -> ApiResult<Json<Value>> {
     provider_http::preview_sources(app, workspace, Value::Object(body)).await
+}
+
+#[derive(Deserialize)]
+pub struct FileProduct {
+    product: Product,
+}
+
+fn bad_file(error: impl std::fmt::Display) -> ApiError {
+    ApiError::field(StatusCode::BAD_REQUEST, "file", error.to_string())
+}
+
+pub async fn files(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<FileProduct>,
+) -> ApiResult<Json<Value>> {
+    tokio::task::spawn_blocking(move || {
+        let snapshot = app.provider_snapshot()?;
+        let files = snapshot.local_files(&id, query.product).map_err(bad_file)?;
+        Ok(Json(json!({"files": files})))
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
+pub async fn upload_file(
+    State(app): State<AppState>,
+    workspace: Workspace,
+    Path(id): Path<String>,
+    Query(query): Query<FileProduct>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> ApiResult<Json<Value>> {
+    let product = query.product;
+    let lookup_id = id.clone();
+    let (directory, staged, admission) = workspace
+        .run(app.clone(), move |app, _, session| {
+            let admission = admit_upload(app, session)?;
+            let registry = app.providers.lock().expect("provider registry lock");
+            let current =
+                ProviderRegistry::load(&app.data_directory).map_err(ApiError::internal)?;
+            let directory = current
+                .local_directory(&lookup_id, product)
+                .map_err(bad_file)?;
+            create_plain_directory(directory.parent().expect("local sources root"))?;
+            create_plain_directory(&directory)?;
+            let staged = tempfile::Builder::new()
+                .prefix(".terrain-upload-")
+                .tempfile_in(&directory)
+                .map_err(ApiError::internal)?;
+            drop(registry);
+            Ok((directory, staged, admission))
+        })
+        .await?;
+    let (staged, name) = stage_tile_upload(staged, multipart, UPLOAD_LIMIT).await?;
+    if !valid_local_filename(&name) {
+        return Err(bad_file(
+            "Use a GeoTIFF filename without path separators or ..",
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        let _admission = admission;
+        validate_local_upload(&staged).map_err(bad_file)?;
+        let _guard = app.providers.lock().expect("provider registry lock");
+        let current = ProviderRegistry::load(&app.data_directory).map_err(ApiError::internal)?;
+        if current.local_directory(&id, product).map_err(bad_file)? != directory {
+            return Err(ApiError::conflict(
+                "The local source directory changed; upload again",
+            ));
+        }
+        let path = directory.join(&name);
+        staged.persist_noclobber(path).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                ApiError::conflict("A GeoTIFF with that name already exists")
+            } else {
+                ApiError::internal(error)
+            }
+        })?;
+        Ok(Json(json!({"name": name})))
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
+pub async fn delete_file(
+    State(app): State<AppState>,
+    Path((id, name)): Path<(String, String)>,
+    Query(query): Query<FileProduct>,
+) -> ApiResult<Json<Value>> {
+    if !valid_local_filename(&name) {
+        return Err(bad_file(
+            "Use a GeoTIFF filename without path separators or ..",
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        let _guard = app.providers.lock().expect("provider registry lock");
+        let current = ProviderRegistry::load(&app.data_directory).map_err(ApiError::internal)?;
+        let directory = current
+            .local_directory(&id, query.product)
+            .map_err(bad_file)?;
+        let path = directory.join(name);
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ApiError::missing("GeoTIFF file not found")
+            } else {
+                ApiError::internal(error)
+            }
+        })?;
+        if linked(&metadata) || !metadata.is_file() {
+            return Err(ApiError::missing("GeoTIFF file not found"));
+        }
+        fs::remove_file(path).map_err(ApiError::internal)?;
+        Ok(Json(json!({"ok": true})))
+    })
+    .await
+    .map_err(ApiError::internal)?
 }

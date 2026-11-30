@@ -16,14 +16,14 @@ adds a **provider registry** for terrain (DTM/DOM) and map layers, with:
 - Custom providers that a user adds from the dashboard or by editing
   `<data>/providers.json`.
 - Source kinds: **WCS** (1.0.0 and 2.0.1), **single COG** and **tiled COG**
-  (one COG per grid cell, URL template), plus map layers as **XYZ/WMTS tile
-  templates** and **WMS**.
+  (one COG per grid cell, URL template), **local GeoTIFF files**, plus map
+  layers as **XYZ/WMTS tile templates** and **WMS**.
 - Automatic geographic provider selection, priority, regional high-resolution
   preference and global fallback, per download tile, with gap filling.
 - Caching, validation, CRS conversion (warp to the project's projected CRS) and
   on-demand downloads (HTTP range reads of only the COG blocks needed).
 
-Non-goals: raster reprojection of uploaded files, vertical datum conversion,
+Non-goals: raster reprojection of direct project uploads, vertical datum conversion,
 authenticated OAuth flows, offline basemap caching.
 
 ## Key decision: warp on download
@@ -36,7 +36,7 @@ the project's **target CRS** on the existing planner grid:
 ```
 plan tile (target CRS, bounds, width×height)
   └─ for each ranked provider intersecting the tile:
-       fetch source pixels (WCS GetCoverage or COG range reads)
+       read source pixels (WCS GetCoverage, COG ranges, or local GeoTIFFs)
        warp/resample into the target grid (bilinear, nodata-aware)
        fill only pixels that are still empty
   └─ write a validated single-band Float32 GeoTIFF in the target CRS
@@ -99,9 +99,9 @@ Written atomically (temp + rename). Unknown fields are rejected.
 
 | Field | Type | Rules |
 | --- | --- | --- |
-| `id` | string | `^[a-z0-9][a-z0-9-]{0,47}$`, unique across built-in and custom. `auto` is reserved for automatic terrain selection. |
+| `id` | string | `^[a-z0-9][a-z0-9-]{0,47}$`, unique across built-in and custom. `auto` and `none` are reserved for terrain selection. |
 | `name` | string | 1–80 chars, shown to people |
-| `kind` | `"wcs"` \| `"cog"` \| `"cog_tiles"` | |
+| `kind` | `"wcs"` \| `"cog"` \| `"cog_tiles"` \| `"local"` | |
 | `products` | object | keys `dtm` and/or `dom`; at least one |
 | `coverage` | Coverage | where the provider has data |
 | `region` | string | optional, 1–40 chars, place name shown to people ("Norway"); display only. Without it the UI shows the bounds or "Global". |
@@ -144,6 +144,13 @@ Written atomically (temp + rename). Unknown fields are rejected.
   `{lon3}` zero-padded to 3, `{lat_n}` / `{lat_n2}` (northern edge, used by
   USGS), `{lat_signed}`, `{lon_signed}`. Unknown placeholders are a
   validation error.
+- **local**: `{ "directory": "<segment>" }`. The directory is one segment
+  matching `^[a-z0-9][a-z0-9-]{0,47}$` under `local-sources/` beside the
+  resolved `providers.json`. It is scanned for regular `.tif` and `.tiff`
+  files (case-insensitive), with links and reparse points skipped. Each raster
+  supplies its own CRS and geotransform. The usable footprint is the union of
+  the raster footprints clipped to the provider's configured coverage. Where
+  files overlap, the first valid sample in filename order wins.
 
 URLs must be `https://` (or `http://` only for loopback/`localhost`, so tests
 and local GeoServer work). Every placeholder used must be known. `${ENV}`
@@ -224,9 +231,17 @@ providers ranked first for any tile)`, then the existing auto-coarsening by
 pixel budget. So a 10 m request in Norway stays 10 m, and in Brazil becomes
 30 m without wasting pixels.
 
-**DOM.** Only providers offering `dom`. If none covers the area, the DOM plan
-is omitted and the estimate says so (`dom_unavailable_reason`). Never fill DOM
-from a DTM provider.
+**DOM.** Projects set `terrain.dom_source` to `"auto"` (the default),
+`"none"`, or an enabled provider ID that offers DOM. Automatic selection uses
+the DTM pin and fallback settings with the ranked DOM candidates. A pinned DOM
+source supplies that product by itself. Estimates report the approximate
+number of surface pixels outside that source's footprint as
+`dom_uncovered_pixels`. The estimate uses metadata, so nodata within a
+footprint may create additional gaps. Where no source covers the area, the DOM
+plan is omitted and `dom_unavailable_reason` explains why. `"none"`
+omits the DOM download. Successful route preparation with a pinned source or
+`"none"` replaces prior downloaded route DOM while preserving project uploads
+and shared cache entries.
 
 ## Fetch, cache and validation
 
@@ -248,8 +263,10 @@ Cache root: `shared-cache/` as today.
   The registry uses the new cache keys for its composed results and WCS
   responses.
 
-Changing a provider's fetch-relevant fields changes its hash, so stale caches
-are never reused. Cache directories are created lazily.
+Changing a provider's fetch-relevant fields changes its hash. A local product's
+fetch hash and the registry fingerprint additionally include the sorted file
+listing (filename, byte length and modification time). Edits create distinct
+cache keys. Old entries stay in the cache, and directories are created lazily.
 
 Validation:
 
@@ -298,12 +315,12 @@ impl ProviderRegistry {
     pub fn terrain(&self) -> &[TerrainProvider];               // effective, enabled + disabled flagged
     pub fn basemaps(&self) -> &[MapLayer];
     pub fn rank(&self, product: Product, footprint_wgs84: &MultiPolygon<f64>, pin: SourceChoice) -> Vec<&TerrainProvider>;
-    pub fn describe_area(&self, area_wgs84: &MultiPolygon<f64>, include_dom: bool, pin: SourceChoice) -> AreaSources; // for UI preview
+    pub fn describe_area(&self, area_wgs84: &MultiPolygon<f64>, choice: &SourceChoice) -> AreaSources; // for UI preview
     pub fn select_target_crs(&self, area_wgs84: &MultiPolygon<f64>) -> Result<TerrainCrs>;
 }
 pub struct TerrainDownloader { /* registry snapshot, cache root, client, limits, timing */ }
 impl TerrainDownloader {
-    pub fn plan_download(&self, crs, bounds, requested_resolution_m, area: DownloadArea, options: PlanOptions, include_dom, pin) -> Result<SourcePlan>;
+    pub fn plan_download(&self, crs, bounds, requested_resolution_m, area: DownloadArea, options: PlanOptions, choice: SourceChoice) -> Result<SourcePlan>;
     pub fn plan_coverage_extension(&self, crs, missing_dtm, missing_dom: Option<_>, resolution_m, pin) -> Result<SourceCoveragePlan>;
     pub fn estimate(&self, crs, plan: &SourcePlan, existing_directory: &Path) -> Result<SourceEstimate>;
     pub fn fetch_plan(&self, product, crs, plan, cancelled, progress: impl FnMut(TileProgress)) -> Result<FetchedTiles>; // paths + warnings + providers used
@@ -325,7 +342,10 @@ compatibility layer or be removed once the server no longer uses it.
     {"id": "kartverket-nhm", "name": "Kartverket NHM", "product": "dtm", "tiles": 3, "resolution_m": 1, "surface_model": false, "attribution": "© Kartverket"},
     {"id": "copernicus-glo30", "name": "Copernicus GLO-30", "product": "dtm", "tiles": 1, "resolution_m": 30, "surface_model": true, "attribution": "..."}
   ],
+  "dom_source_name": null,
   "dom_unavailable_reason": null,
+  "dom_uncovered_pixels": null,
+  "replaced_dom_tiles": 0,
   "uncovered_area_km2": 0.0,
   "warnings": []
 }
@@ -342,14 +362,19 @@ compatibility layer or be removed once the server no longer uses it.
 | PUT | `/api/data-sources` | full `CustomFile`. 400 with `{"error": "...", "issues": [{"path": "...", "message": "..."}]}` on validation failure. Saves atomically; returns the GET payload. Redacted `"***"` header values keep their stored value. |
 | POST | `/api/data-sources/validate` | `CustomFile` → `{ "ok": bool, "issues": [...] }` without saving. |
 | POST | `/api/data-sources/{id}/probe` | `{ "latitude": .., "longitude": .. }` → `ProbeResult` `{ ok, crs, resolution_m, valid_fraction, min_m, max_m, mean_m, elapsed_ms, bytes_fetched, message }`. Runs on a worker, bounded to 30 s. |
-| POST | `/api/data-sources/preview` | `{ "a": [lat,lon], "b": [lat,lon], "known_routers"?, "manual_routers"?, "terrain": {...} }` → `{ "crs": "EPSG:…", "sources": [...as in estimate, without tile counts, plus "coverage_share" (area inside the provider's coverage), "primary_share" (area where it is the finest covering source) and "role": "primary" \| "fallback"], "dom_available": bool, "summary": "Kartverket NHM · 1 m ground and surface. No-data gaps fall back to Copernicus GLO-30" }`. With several primaries the summary gives each one's share ("… for 9% of the area"). Cheap, no network. |
+| GET | `/api/data-sources/{id}/files?product=dom` | Custom local product only. Returns `{"files":[{"name","bytes","crs","resolution_m","bounds"}]}`, with WGS84 bounds in west, south, east, north order. Unreadable files carry an `error`. |
+| POST | `/api/data-sources/{id}/files?product=dom` | Upload one multipart `file` (up to 512 MiB). Validates the GeoTIFF and stages it before publishing under its original filename. An existing file with the same name returns 409. |
+| DELETE | `/api/data-sources/{id}/files/{name}?product=dom` | Remove a file from the specified custom local product. Names are plain GeoTIFF filenames without separators or `..`. |
+| POST | `/api/data-sources/preview` | `{ "a": [lat,lon], "b": [lat,lon], "known_routers"?, "manual_routers"?, "terrain": {...} }` → `{ "crs": "EPSG:…", "sources": [...as in estimate, without tile counts, plus "coverage_share" (area inside the provider's coverage), "primary_share" (area where it is the finest covering source) and "role": "primary" \| "fallback"], "dom_available": bool, "summary": "Kartverket NHM · 1 m ground and surface. No-data gaps fall back to Copernicus GLO-30" }`. With several primaries the summary gives each one's share ("… for 9% of the area"). Also returns `dom_source_name`, `dom_unavailable_reason` and `dom_uncovered_share` (for a pinned source). No network. |
 
 Existing `/api/terrain/estimate`, `/api/terrain/prepare`,
 `/api/coverage/terrain/estimate` and `/api/coverage/terrain/prepare` keep
 their routes and job semantics; they use the registry instead of Kartverket.
 `terrain` options gain `"source": "auto" | "<provider-id>"` (default `"auto"`)
 and `"fallback": bool` (default true). Unknown/disabled source ids → 400
-"Terrain source X is not available". Saved plans without `source` mean auto.
+"Terrain source X is not available". Invalid DOM IDs return 400 with
+`field: "terrain.dom_source"`. Saved plans without `source` or `dom_source`
+default to automatic selection.
 
 Concurrency: definition changes take effect for new estimates. A running
 download keeps the registry snapshot it started with. Estimates and prepares
@@ -391,8 +416,9 @@ Follow `docs/UX_DESIGN_RULES.md`.
 - Button "Estimate Kartverket terrain" → **Estimate terrain download**. The
   inline estimate and the combined estimate dialog list sources with tile
   counts and attributions.
-- If no DOM source covers the route, the "Also download surface terrain"
-  checkbox shows the reason inline and the estimate says DTM only.
+- **Clutter source (DOM)** sits below **Terrain source**. Choose Automatic,
+  an enabled DOM provider by name, or None. The status shows the selected
+  source or explains why surface terrain is unavailable.
 - Job stage text names the provider: "DTM tile 3/7 · Copernicus GLO-30".
 
 **⋯ project menu → Data sources…** (rare operation, opens a dialog; add the
@@ -403,10 +429,12 @@ row to the IA table in `UX_DESIGN_RULES.md`):
   enabled toggle (`aria-pressed` or checkbox), and for custom rows Edit and
   Remove (Remove goes through `askActionDialog` naming the source).
 - **Add source** opens an editor form with a kind select (WCS, COG, COG tiles,
-  XYZ map tiles, WMS map) and the relevant fields; an "Edit as JSON"
+  Local GeoTIFF files, XYZ map tiles, WMS map) and the relevant fields; an "Edit as JSON"
   disclosure shows the definition JSON. Field errors from the validate
   endpoint appear next to fields (`aria-invalid`, `.field-error`) and focus
   moves to the first one.
+- Saved local products list their files and allow multiple selection for upload,
+  confirmed removal and copying the union of file bounds into the coverage box.
 - **Test** (terrain): probes at the current map centre and shows the result
   (valid fraction, min/max, elapsed). **Preview** (map layer): adds the layer
   to the map temporarily.

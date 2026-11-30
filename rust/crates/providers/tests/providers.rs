@@ -330,7 +330,7 @@ fn wcs_coverage_extension_selects_each_missing_product_independently() {
         .plan_coverage_extension(CRS, &empty, Some(&empty), 10.)
         .unwrap();
     assert!(extension.dtm.is_none() && extension.dom.is_none());
-    assert!(extension.estimate.include_dom);
+    assert!(extension.estimate.has_dom);
     assert_eq!(extension.estimate.cache_total, 0);
 }
 

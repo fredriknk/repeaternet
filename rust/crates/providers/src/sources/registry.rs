@@ -21,9 +21,10 @@ use crate::{
 
 use super::{
     atomic_write, hash,
+    local::{plain_directory, Inventory},
     schema::{env_reference, parse_crs, rectangle, validate},
-    Coverage, CrsRule, CustomFile, MapLayer, Product, ProductDefinition, TerrainProvider,
-    ValidationIssue,
+    Coverage, CrsRule, CustomFile, LocalFileInfo, MapLayer, Product, ProductDefinition,
+    TerrainProvider, ValidationIssue,
 };
 
 const BUILTINS: &str = include_str!("../builtin_providers.json");
@@ -41,6 +42,7 @@ fn builtin_file() -> &'static CustomFile {
 pub struct SourceChoice {
     pub source: String,
     pub fallback: bool,
+    pub dom_source: String,
 }
 
 impl Default for SourceChoice {
@@ -48,13 +50,30 @@ impl Default for SourceChoice {
         Self {
             source: "auto".into(),
             fallback: true,
+            dom_source: "auto".into(),
         }
     }
 }
 
 impl SourceChoice {
-    fn pin(&self) -> Option<&str> {
-        (self.source != "auto").then_some(&self.source)
+    pub fn wants_dom(&self) -> bool {
+        self.dom_source != "none"
+    }
+
+    pub fn dom_pin(&self) -> Option<&str> {
+        (!matches!(self.dom_source.as_str(), "auto" | "none")).then_some(&self.dom_source)
+    }
+
+    fn pin(&self, product: Product) -> Option<&str> {
+        if product == Product::Dom && self.dom_source != "auto" {
+            Some(&self.dom_source)
+        } else {
+            (self.source != "auto").then_some(&self.source)
+        }
+    }
+
+    fn allows_fallback(&self, product: Product) -> bool {
+        self.fallback && (product == Product::Dtm || self.dom_source == "auto")
     }
 }
 
@@ -66,6 +85,8 @@ pub struct ProviderRegistry {
     fingerprint: String,
     file: PathBuf,
     errors: Vec<ValidationIssue>,
+    local_root: PathBuf,
+    local: BTreeMap<String, std::result::Result<Inventory, String>>,
 }
 
 impl ProviderRegistry {
@@ -123,8 +144,31 @@ impl ProviderRegistry {
         }
         terrain.extend(custom.terrain.clone());
         basemaps.extend(custom.basemaps.clone());
-        let fingerprint =
-            hash(&serde_json::to_vec(&(&terrain, &basemaps)).expect("registry serializes"));
+        let local_root = file.with_file_name("local-sources");
+        let local: BTreeMap<_, _> = terrain
+            .iter()
+            .flat_map(|p| [p.products.dtm.as_ref(), p.products.dom.as_ref()])
+            .filter_map(|p| match p {
+                Some(ProductDefinition::Local(local)) => Some(local.directory.clone()),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|segment| {
+                let inventory = Inventory::load(&local_root, &local_root.join(&segment))
+                    .map_err(|error| error.to_string());
+                (segment, inventory)
+            })
+            .collect();
+        let listings: Vec<_> = local
+            .iter()
+            .map(|(directory, inventory)| {
+                (directory, inventory.as_ref().map(|listing| &listing.hash))
+            })
+            .collect();
+        let fingerprint = hash(
+            &serde_json::to_vec(&(&terrain, &basemaps, listings)).expect("registry serializes"),
+        );
         Self {
             terrain,
             basemaps,
@@ -132,7 +176,74 @@ impl ProviderRegistry {
             fingerprint,
             file,
             errors,
+            local_root,
+            local,
         }
+    }
+
+    fn local_segment(&self, id: &str, product: Product) -> Result<&str> {
+        self.custom
+            .terrain
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.products.get(product))
+            .and_then(|p| match p {
+                ProductDefinition::Local(local) => Some(local.directory.as_str()),
+                _ => None,
+            })
+            .ok_or_else(|| invalid("Select a custom local source with this product"))
+    }
+
+    pub fn local_directory(&self, id: &str, product: Product) -> Result<PathBuf> {
+        let path = self.local_root.join(self.local_segment(id, product)?);
+        if plain_directory(&self.local_root)? {
+            plain_directory(&path)?;
+        }
+        Ok(path)
+    }
+
+    pub fn local_files(&self, id: &str, product: Product) -> Result<Vec<LocalFileInfo>> {
+        let segment = self.local_segment(id, product)?;
+        let inventory = self.inventory(segment)?;
+        Ok(inventory
+            .files
+            .iter()
+            .map(|tile| tile.info.clone())
+            .collect())
+    }
+
+    pub(super) fn inventory(&self, segment: &str) -> Result<&Inventory> {
+        self.local
+            .get(segment)
+            .ok_or_else(|| invalid("Local source directory is not registered"))?
+            .as_ref()
+            .map_err(|error| invalid(error.clone()))
+    }
+
+    pub(super) fn coverage_geometry(
+        &self,
+        provider: &TerrainProvider,
+        product: Product,
+    ) -> MultiPolygon<f64> {
+        if let Some(ProductDefinition::Local(local)) = provider.products.get(product) {
+            return self.inventory(&local.directory).map_or_else(
+                |_| MultiPolygon::empty(),
+                |inventory| {
+                    if matches!(provider.coverage, Coverage::Global) {
+                        inventory.coverage.clone()
+                    } else {
+                        inventory
+                            .coverage
+                            .intersection(&provider.coverage.geometry())
+                    }
+                },
+            );
+        }
+        provider.coverage.geometry()
+    }
+
+    pub(super) fn global_coverage(provider: &TerrainProvider) -> bool {
+        provider.kind != super::TerrainKind::Local && matches!(provider.coverage, Coverage::Global)
     }
 
     pub fn validate_custom(json: &Value) -> std::result::Result<CustomFile, Vec<ValidationIssue>> {
@@ -252,8 +363,19 @@ impl ProviderRegistry {
     }
 
     pub fn check_choice(&self, choice: &SourceChoice) -> Result<()> {
-        if let Some(id) = choice.pin() {
+        if let Some(id) = choice.pin(Product::Dtm) {
             self.provider(id)?;
+        }
+        self.check_dom_choice(choice)
+    }
+
+    pub fn check_dom_choice(&self, choice: &SourceChoice) -> Result<()> {
+        if let Some(id) = choice.dom_pin().filter(|id| {
+            !self
+                .provider(id)
+                .is_ok_and(|provider| provider.products.dom.is_some())
+        }) {
+            return Err(invalid(format!("Clutter source {id} is not available")));
         }
         Ok(())
     }
@@ -264,24 +386,34 @@ impl ProviderRegistry {
         footprint: &MultiPolygon<f64>,
         choice: &SourceChoice,
     ) -> Vec<&TerrainProvider> {
+        if product == Product::Dom && !choice.wants_dom() {
+            return Vec::new();
+        }
         let center = centroid(footprint);
+        let pin = choice.pin(product);
         let mut candidates: Vec<_> = self
             .terrain
             .iter()
             .filter(|p| p.enabled && p.products.get(product).is_some())
-            .filter(|p| {
-                choice
-                    .pin()
-                    .is_none_or(|pin| choice.fallback || p.id == pin)
+            .filter(|p| pin.is_none_or(|id| choice.allows_fallback(product) || p.id == id))
+            .filter_map(|p| {
+                if Self::global_coverage(p) {
+                    return Some((p, center.is_some()));
+                }
+                let geometry = self.coverage_geometry(p, product);
+                geometry.intersects(footprint).then(|| {
+                    let contains = center.is_some_and(|c| {
+                        geo::Contains::contains(
+                            &geometry,
+                            &geo::Point::new(c.longitude, c.latitude),
+                        )
+                    });
+                    (p, contains)
+                })
             })
-            .filter(|p| {
-                matches!(p.coverage, Coverage::Global)
-                    || p.coverage.geometry().intersects(footprint)
-            })
-            .map(|p| (p, center.is_some_and(|center| p.coverage.contains(center))))
             .collect();
         candidates.sort_by(|(a, a_contains), (b, b_contains)| {
-            let pinned = |p: &TerrainProvider| choice.pin() == Some(p.id.as_str());
+            let pinned = |p: &TerrainProvider| pin == Some(p.id.as_str());
             pinned(b)
                 .cmp(&pinned(a))
                 .then(b_contains.cmp(a_contains))
@@ -351,12 +483,33 @@ impl ProviderRegistry {
         Ok(TerrainCrs::for_wgs84_location(center)?)
     }
 
-    pub fn describe_area(
+    pub(super) fn dom_source_name(
         &self,
-        area: &MultiPolygon<f64>,
-        include_dom: bool,
         choice: &SourceChoice,
-    ) -> AreaSources {
+        primary: Option<&TerrainProvider>,
+    ) -> Option<String> {
+        choice
+            .dom_pin()
+            .and_then(|id| self.provider(id).ok())
+            .or(primary)
+            .map(|provider| provider.name.clone())
+    }
+
+    pub(super) fn dom_unavailable_reason(
+        &self,
+        choice: &SourceChoice,
+        empty: bool,
+    ) -> Option<String> {
+        if !choice.wants_dom() || !empty {
+            return None;
+        }
+        Some(self.dom_source_name(choice, None).map_or_else(
+            || "No surface terrain source covers this area".into(),
+            |name| format!("{name} has no surface terrain in this area"),
+        ))
+    }
+
+    pub fn describe_area(&self, area: &MultiPolygon<f64>, choice: &SourceChoice) -> AreaSources {
         let dtm = self.rank(Product::Dtm, area, choice);
         let dom = self.rank(Product::Dom, area, choice);
         let total = area.unsigned_area();
@@ -369,39 +522,37 @@ impl ProviderRegistry {
         };
         // Each tile prefers the finest provider that covers it, so credit
         // each provider with the part of the area no finer provider covers.
-        let primary_shares = |ranked: &[&TerrainProvider]| {
+        let primary_shares = |product, ranked: &[&TerrainProvider]| {
             let mut order: Vec<usize> = (0..ranked.len()).collect();
             order.sort_by(|&a, &b| {
-                ranked[a]
-                    .resolution_m
-                    .total_cmp(&ranked[b].resolution_m)
+                let pinned = |index: usize| choice.pin(product) == Some(ranked[index].id.as_str());
+                pinned(b)
+                    .cmp(&pinned(a))
+                    .then(ranked[a].resolution_m.total_cmp(&ranked[b].resolution_m))
                     .then(ranked[b].priority.cmp(&ranked[a].priority))
                     .then(a.cmp(&b))
             });
             let mut uncovered = area.clone();
             let mut shares = vec![0.0; ranked.len()];
             for index in order {
-                let coverage = ranked[index].coverage.geometry();
+                let coverage = self.coverage_geometry(ranked[index], product);
                 shares[index] = share(&uncovered.intersection(&coverage));
                 uncovered = uncovered.difference(&coverage);
             }
             (shares, share(&uncovered))
         };
-        let (dtm_shares, dtm_uncovered) = primary_shares(&dtm);
-        let (dom_shares, _) = primary_shares(&dom);
+        let (dtm_shares, dtm_uncovered) = primary_shares(Product::Dtm, &dtm);
+        let (dom_shares, dom_uncovered) = primary_shares(Product::Dom, &dom);
         let mut sources = Vec::new();
         for (product, ranked, shares) in [
             (Product::Dtm, &dtm, &dtm_shares),
             (Product::Dom, &dom, &dom_shares),
         ] {
-            if product == Product::Dom && !include_dom {
-                continue;
-            }
             for (provider, &primary_share) in ranked.iter().zip(shares) {
-                let coverage_share = if matches!(provider.coverage, Coverage::Global) {
+                let coverage_share = if Self::global_coverage(provider) {
                     1.0
                 } else {
-                    share(&area.intersection(&provider.coverage.geometry()))
+                    share(&area.intersection(&self.coverage_geometry(provider, product)))
                 };
                 sources.push(AreaSource {
                     source: SourceInfo::new(provider, product),
@@ -433,11 +584,10 @@ impl ProviderRegistry {
             let mut parts: Vec<String> = primaries
                 .iter()
                 .map(|(provider, share)| {
-                    let with_surface = include_dom
-                        && dom
-                            .iter()
-                            .zip(&dom_shares)
-                            .any(|(p, s)| p.id == provider.id && *s >= PRIMARY_SHARE_MINIMUM);
+                    let with_surface = dom
+                        .iter()
+                        .zip(&dom_shares)
+                        .any(|(p, s)| p.id == provider.id && *s >= PRIMARY_SHARE_MINIMUM);
                     let mut text = format!(
                         "{} · {} m {}",
                         provider.name,
@@ -473,8 +623,13 @@ impl ProviderRegistry {
             }
             summary
         };
+        let dom_source_name = self.dom_source_name(choice, dom.first().copied());
+        let dom_unavailable_reason = self.dom_unavailable_reason(choice, dom.is_empty());
         AreaSources {
             sources,
+            dom_source_name,
+            dom_unavailable_reason,
+            dom_uncovered_share: choice.dom_pin().map(|_| dom_uncovered),
             dom_available: !dom.is_empty(),
             summary,
         }
@@ -531,6 +686,9 @@ pub enum SourceRole {
 pub struct AreaSources {
     pub sources: Vec<AreaSource>,
     pub dom_available: bool,
+    pub dom_source_name: Option<String>,
+    pub dom_unavailable_reason: Option<String>,
+    pub dom_uncovered_share: Option<f64>,
     pub summary: String,
 }
 

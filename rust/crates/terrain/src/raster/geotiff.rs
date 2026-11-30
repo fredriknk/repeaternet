@@ -713,7 +713,7 @@ pub(super) fn geotransform(ifd: &Ifd, pixel_is_point: bool) -> RasterResult<[f64
     Ok(transform)
 }
 
-fn footprint([x, a, b, y, d, e]: [f64; 6], width: usize, height: usize) -> [Point; 4] {
+pub(super) fn footprint([x, a, b, y, d, e]: [f64; 6], width: usize, height: usize) -> [Point; 4] {
     let (width, height) = (width as f64, height as f64);
     [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)].map(|(col, row)| Point {
         x: x + a * col + b * row,

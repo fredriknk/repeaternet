@@ -7,8 +7,8 @@ use tiff_reader::{constants::TAG_SUB_IFDS, Ifd, OpenOptions, RasterLayout, TiffF
 use crate::{Bounds, LonLat, Point, TerrainCrs, TerrainError, Transformer};
 
 use super::geotiff::{
-    elevation_layout, find_mask, geotransform, invalid, nodata, subfile_type, RasterResult,
-    SparseBlocks,
+    elevation_layout, find_mask, footprint, geotransform, invalid, nodata, subfile_type,
+    RasterResult, SparseBlocks,
 };
 use super::{geokeys, TiffSource};
 
@@ -198,6 +198,34 @@ impl SourceRaster {
         self.resolution_m
     }
 
+    pub fn resolution_m_at_latitude(&self, latitude: f64) -> f64 {
+        ground_resolution(self.crs, self.transform, latitude)
+    }
+
+    /// Corners of the raster in its native CRS, including the outer pixel edges.
+    pub fn footprint(&self) -> [Point; 4] {
+        footprint(self.transform, self.layout.width, self.layout.height)
+    }
+
+    /// Decode every block in the selected image and internal mask.
+    pub fn validate_pixels(&self) -> Result<(), TerrainError> {
+        for ifd in std::iter::once(&self.image).chain(self.mask.as_ref()) {
+            let (cols, rows) = if ifd.is_tiled() {
+                (ifd.tile_width().unwrap(), ifd.tile_height().unwrap())
+            } else {
+                (ifd.width(), ifd.rows_per_strip())
+            };
+            for row in (0..ifd.height() as usize).step_by(rows as usize) {
+                for col in (0..ifd.width() as usize).step_by(cols as usize) {
+                    self.tiff
+                        .read_window_bytes_from_ifd(ifd, row, col, 1, 1)
+                        .map_err(|error| raster_error(error.into()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn matches_grid(
         &self,
         crs: TerrainCrs,
@@ -384,9 +412,13 @@ impl SourceRaster {
     }
 }
 
-fn validate_transform(crs: SourceCrs, [_, a, b, _, d, e]: [f64; 6]) -> RasterResult<()> {
+fn validate_transform(
+    crs: SourceCrs,
+    transform @ [_, a, b, _, d, e]: [f64; 6],
+) -> RasterResult<()> {
     let determinant = a * e - b * d;
-    if !determinant.is_finite()
+    if !transform.into_iter().all(f64::is_finite)
+        || !determinant.is_finite()
         || determinant == 0.0
         || matches!(crs, SourceCrs::Geographic(_)) && (b != 0.0 || d != 0.0)
     {
