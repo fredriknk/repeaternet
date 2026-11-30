@@ -68,7 +68,7 @@ pub struct TerrainEstimate {
     pub available_disk_mib: f64,
     pub cache_hits: usize,
     pub cache_total: usize,
-    pub include_dom: bool,
+    pub has_dom: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,7 +83,7 @@ pub struct CoverageTerrainEstimate {
     pub estimated_disk_mib: f64,
     pub cache_hits: usize,
     pub cache_total: usize,
-    pub include_dom: bool,
+    pub has_dom: bool,
 }
 
 #[derive(Debug)]
@@ -331,12 +331,12 @@ impl KartverketProvider {
         &self,
         crs: TerrainCrs,
         plan: &DownloadPlan,
-        include_dom: bool,
+        has_dom: bool,
         disk_directory: &Path,
     ) -> Result<TerrainEstimate> {
-        let product_count = 1 + usize::from(include_dom);
+        let product_count = 1 + usize::from(has_dom);
         let mut cache_hits = self.cached_tile_count(Product::Dtm, crs, plan)?;
-        if include_dom {
+        if has_dom {
             cache_hits += self.cached_tile_count(Product::Dom, crs, plan)?;
         }
         let raw = plan.estimated_raw_mib_per_product() * product_count as f64;
@@ -353,13 +353,13 @@ impl KartverketProvider {
             available_disk_mib: fs2::available_space(disk_directory)? as f64 / MIB,
             cache_hits,
             cache_total: plan.tiles.len() * product_count,
-            include_dom,
+            has_dom,
         })
     }
 
     /// Plan on the union of the missing product footprints, then select tiles
     /// for each product independently. An empty polygon represents no missing
-    /// area. A DOM geometry, including an empty one, enables include_dom.
+    /// area. A DOM geometry, including an empty one, enables has_dom.
     pub fn plan_coverage_extension(
         &self,
         crs: TerrainCrs,
@@ -386,7 +386,7 @@ impl KartverketProvider {
             estimated_disk_mib: 0.0,
             cache_hits: 0,
             cache_total: 0,
-            include_dom: missing_dom.is_some(),
+            has_dom: missing_dom.is_some(),
         };
         let mut dtm = None;
         let mut dom = None;

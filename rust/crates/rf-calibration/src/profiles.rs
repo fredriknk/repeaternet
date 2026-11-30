@@ -70,6 +70,7 @@ impl TerrainKey {
             }
             .into(),
             fallback: false,
+            dom_source: if self.norway { "auto" } else { "none" }.into(),
         }
     }
 }
@@ -286,7 +287,6 @@ fn plan_batch<'a>(
             auto_resolution: false,
             ..PlanOptions::default()
         },
-        key.norway,
         key.choice(),
     ) {
         Ok(plan) => batches.push(Batch { key, chords, plan }),

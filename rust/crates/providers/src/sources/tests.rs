@@ -182,21 +182,24 @@ fn ranking_pinning_and_target_zones() {
     assert_eq!(
         ids(SourceChoice {
             source: "touching".into(),
-            fallback: false
+            fallback: false,
+            ..SourceChoice::default()
         }),
         ["touching"]
     );
     assert_eq!(
         ids(SourceChoice {
             source: "lower".into(),
-            fallback: true
+            fallback: true,
+            ..SourceChoice::default()
         })[0],
         "lower"
     );
     assert!(registry
         .check_choice(&SourceChoice {
             source: "kartverket-nhm".into(),
-            fallback: true
+            fallback: true,
+            ..SourceChoice::default()
         })
         .is_err());
     let registry = ProviderRegistry::builtin();
@@ -230,7 +233,7 @@ fn area_preview_separates_primary_sources_from_fallbacks() {
             .collect::<Vec<_>>()
     };
 
-    let oslo = registry.describe_area(&area([10.75, 59.91]), true, &SourceChoice::default());
+    let oslo = registry.describe_area(&area([10.75, 59.91]), &SourceChoice::default());
     assert_eq!(
         roles(&oslo),
         [
@@ -246,7 +249,13 @@ fn area_preview_separates_primary_sources_from_fallbacks() {
 
     // Straddles the Norway–Sweden border at about 11.4°E (cut by the mainland polygon).
     let border = MultiPolygon(vec![rectangle([10.9, 59.0, 12.6, 59.3])]);
-    let preview = registry.describe_area(&border, false, &SourceChoice::default());
+    let preview = registry.describe_area(
+        &border,
+        &SourceChoice {
+            dom_source: "none".into(),
+            ..SourceChoice::default()
+        },
+    );
     let primary: Vec<_> = preview
         .sources
         .iter()
@@ -295,8 +304,10 @@ fn source_resolution_can_reduce_an_initial_grid_over_the_tile_limit() {
             1.0,
             DownloadArea::Bounds,
             options,
-            false,
-            SourceChoice::default(),
+            SourceChoice {
+                dom_source: "none".into(),
+                ..SourceChoice::default()
+            },
         )
         .unwrap();
     let estimate = downloader.estimate(crs, &plan, root.path()).unwrap();
@@ -639,7 +650,6 @@ fn fills_gaps_rejects_value_ranges_and_cancels() {
             10.0,
             DownloadArea::Bounds,
             PlanOptions::default(),
-            true,
             SourceChoice::default(),
         )
         .unwrap();

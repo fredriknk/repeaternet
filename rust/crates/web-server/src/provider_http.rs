@@ -171,7 +171,7 @@ fn download_locations(
 struct Options {
     requested_resolution_m: f64,
     auto_resolution: bool,
-    include_dom: bool,
+    dom_source: String,
     source: String,
     fallback: bool,
 }
@@ -181,7 +181,7 @@ impl Default for Options {
         Self {
             requested_resolution_m: 10.0,
             auto_resolution: true,
-            include_dom: true,
+            dom_source: "auto".into(),
             source: "auto".into(),
             fallback: true,
         }
@@ -359,14 +359,36 @@ impl Options {
         SourceChoice {
             source: self.source.clone(),
             fallback: self.fallback,
+            dom_source: self.dom_source.clone(),
         }
     }
 }
 
 fn require_choice(registry: &ProviderRegistry, choice: &SourceChoice) -> ApiResult<()> {
-    registry
-        .check_choice(choice)
-        .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))
+    if choice.source != "auto" {
+        registry
+            .provider(&choice.source)
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    }
+    registry.check_dom_choice(choice).map_err(|error| {
+        ApiError::field(
+            StatusCode::BAD_REQUEST,
+            "terrain.dom_source",
+            error.to_string(),
+        )
+    })
+}
+
+fn replaced_dom<'a>(
+    context: &'a TerrainContext,
+    choice: &SourceChoice,
+) -> impl Iterator<Item = &'a PathBuf> {
+    let explicit = choice.dom_source != "auto";
+    context
+        .route
+        .paths("dom")
+        .iter()
+        .filter(move |path| explicit && path.starts_with("terrain-generations"))
 }
 
 fn estimate_slot(session: &mut Session, supplemental: bool) -> &mut Option<String> {
@@ -478,8 +500,7 @@ pub async fn preview_sources(
             let transform = Transformer::new(crs).map_err(terrain_invalid)?;
             let (_, geometry) = route_area(&transform, &locations, width, mesh_hull_count)?;
             let footprint = geographic_footprint(&transform, &geometry).map_err(terrain_invalid)?;
-            let mut result =
-                json!(registry.describe_area(&footprint, options.include_dom, &choice));
+            let mut result = json!(registry.describe_area(&footprint, &choice));
             result["crs"] = json!(crs.to_string());
             Ok(Json(result))
         })
@@ -570,13 +591,14 @@ async fn route_plan(
                     auto_resolution: options.auto_resolution,
                     ..PlanOptions::default()
                 },
-                options.include_dom,
                 choice.clone(),
             )
             .map_err(terrain_invalid)?;
         let estimate = provider
             .estimate(crs, &plan, &context.directory)
             .map_err(terrain_invalid)?;
+        let mut estimate = json!(estimate);
+        estimate["replaced_dom_tiles"] = json!(replaced_dom(&context, &choice).count());
         Ok(Download {
             context,
             provider,
@@ -584,7 +606,7 @@ async fn route_plan(
             crs,
             dom: plan.dom,
             dtm: plan.dtm,
-            estimate: json!(estimate),
+            estimate,
             plan: Some(body),
             route_identity: None,
         })
@@ -780,8 +802,9 @@ async fn extra_plan(
             }
         };
         let dtm: MultiPolygon<f64> = missing(terrain.ground_tiles());
-        let dom =
-            (!context.route.paths("dom").is_empty()).then(|| missing(terrain.surface_tiles()));
+        let dom = (choice.wants_dom()
+            && (!context.route.paths("dom").is_empty() || choice.dom_pin().is_some()))
+        .then(|| missing(terrain.surface_tiles()));
         let provider = TerrainDownloader::new(registry, &context.cache_directory, limits)
             .map_err(terrain_invalid)?;
         let plans = provider
@@ -940,9 +963,19 @@ impl TerrainJob {
             .map_err(terrain_invalid)?;
         if let Some(plan) = &self.download.plan {
             let project = session.project_id.clone();
-            let commit = change_terrain(app, key, session, &self.download.context, &[], || {
-                save_plan(&app.store, key, &project, plan)
-            });
+            // An explicit selection replaces previously downloaded surface tiles.
+            // Project uploads and the shared cache live outside these generations.
+            let prior_dom: Vec<_> = replaced_dom(&self.download.context, &self.download.choice)
+                .cloned()
+                .collect();
+            let commit = change_terrain(
+                app,
+                key,
+                session,
+                &self.download.context,
+                &prior_dom,
+                || save_plan(&app.store, key, &project, plan),
+            );
             if let Err(error) = commit {
                 if let Err(rollback) = fs::remove_dir_all(destination) {
                     eprintln!("Could not remove uncommitted generation: {rollback}");
