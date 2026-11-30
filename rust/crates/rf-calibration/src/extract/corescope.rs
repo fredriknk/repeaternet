@@ -5,7 +5,8 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use super::{
-    corescope_hops::{LocatedKeys, RelayHops, read_reports},
+    corescope_events::{self, Event, EventId, Pair},
+    corescope_hops::{LocatedKeys, observe_relay, read_reports},
     model::{Metadata, Position, Sample, Source, TimedPosition, radio_basis},
     privacy::node_id,
     quality::{distance, point},
@@ -15,11 +16,21 @@ use crate::dataset::{Detection, Evidence, Radio};
 const ACTIVE_MS: i64 = 120_000;
 pub(super) const MAX_DETECTION_M: f64 = 100_000.0;
 const MIN_MISSES: u32 = 20;
-const DETECTION_BASIS: &str = "distinct_packet_hashes_per_tx_with_fully_resolved_or_zero_hop_witness; rx reception within ±120 s of the first sighting; endpoints within 100 km at first sighting; unknown transmitter at rx excluded unless heard is confirmed";
+const DETECTION_BASIS: &str = "distinct_packet_hashes_across_sources_with_fully_resolved_or_zero_hop_witness; rx reception within ±120 s of the first sighting; endpoints within 100 km at first sighting; unknown transmitter at rx excluded unless heard is confirmed";
 
 pub(super) const NEIGHBOR_NOTE: &str = "CoreScope neighbors_snapshot omitted. The upstream graph averages observer SNR assigned to graph edges, including inferred origin-to-first-relay edges, and can pool both directions. It does not establish receiver SNR for a directed hop.";
 
-pub(super) fn read(db: &Connection, salt: &str) -> Result<Source> {
+type Activity = BTreeMap<String, Vec<i64>>;
+
+pub(super) struct Capture {
+    pub source: Source,
+    activity: Activity,
+    packets: BTreeMap<String, Packet>,
+    events: Vec<Event>,
+    unhashed_hearing: BTreeSet<Pair>,
+}
+
+pub(super) fn read(db: &Connection, salt: &str) -> Result<Capture> {
     let base: String = db.query_row("SELECT base_url FROM capture_instance", [], |row| {
         row.get(0)
     })?;
@@ -60,10 +71,10 @@ pub(super) fn read(db: &Connection, salt: &str) -> Result<Source> {
          FROM observations ORDER BY seen_ms, endpoint, packet_id, observation_key",
     )?;
     let mut rows = query.query([])?;
-    let mut activity: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut activity = Activity::new();
     let mut packets: BTreeMap<String, Packet> = BTreeMap::new();
-    let mut samples = Vec::new();
-    let mut relay_hops = RelayHops::default();
+    let mut events = Vec::new();
+    let mut unhashed_hearing = BTreeSet::new();
     let mut identities = BTreeMap::new();
     let mut id = |raw: String| {
         identities
@@ -109,7 +120,8 @@ pub(super) fn read(db: &Connection, salt: &str) -> Result<Source> {
         if matches!(route_type, Some(0 | 1)) && prefix_count.is_some_and(|n| n > 0) {
             let prefixes: String = row.get(14)?;
             let advert = row.get::<_, Option<i64>>(15)? == Some(4);
-            relay_hops.observe(
+            observe_relay(
+                &mut events,
                 &mut source,
                 &located_keys,
                 (&hash, ms),
@@ -121,7 +133,7 @@ pub(super) fn read(db: &Connection, salt: &str) -> Result<Source> {
         let first_seen = row.get::<_, Option<i64>>(1)?.unwrap_or(ms);
         let packet = (!hash.is_empty()).then(|| {
             let packet = packets
-                .entry(hash)
+                .entry(hash.clone())
                 .or_insert_with(|| Packet::new(first_seen));
             packet.first_ms = packet.first_ms.min(first_seen);
             packet
@@ -196,40 +208,77 @@ pub(super) fn read(db: &Connection, salt: &str) -> Result<Source> {
             let heard = packet.transmitters.entry(tx.clone()).or_default();
             heard.receivers.insert(rx.clone());
             heard.complete_witness |= complete;
+        } else {
+            unhashed_hearing.insert((tx.clone(), rx.clone()));
         }
         if valid_metrics {
             if !complete {
                 source.count("receptions_resolved_last_hop_incomplete_path");
             }
-            samples.push((
-                tx,
-                rx,
+            events.push(Event {
+                pair: (tx, rx),
+                id: if hash.is_empty() {
+                    EventId::Unkeyed
+                } else {
+                    EventId::Reception(hash)
+                },
                 evidence,
-                Sample {
+                sample: Sample {
                     ms,
                     rssi,
                     snr,
                     region: None,
                 },
                 // A one-byte relay hash (two hex digits) is often ambiguous.
-                !zero_hop && last_prefix_hex.is_some_and(|len| len <= 2),
-            ));
+                short_prefix: !zero_hop && last_prefix_hex.is_some_and(|len| len <= 2),
+            });
         }
     }
     source.prepare_nodes();
-    for (tx, rx, evidence, sample, short_prefix) in samples {
-        let flags: &[&'static str] = if short_prefix {
-            &["short_relay_prefix"]
-        } else {
-            &[]
-        };
-        source.add_sample(&tx, &rx, evidence, sample, flags);
-    }
-    attach_detection(&mut source, &activity, packets);
-    relay_hops.append(&mut source);
     located_keys.extend(observer_keys);
-    read_reports(db, &mut source, &located_keys, &identity)?;
-    Ok(source)
+    read_reports(db, &mut source, &mut events, &located_keys, &identity)?;
+    Ok(Capture {
+        source,
+        activity,
+        packets,
+        events,
+        unhashed_hearing,
+    })
+}
+
+pub(super) fn pool(mut captures: Vec<Capture>) -> Vec<Source> {
+    captures.sort_by(|a, b| a.source.id.cmp(&b.source.id));
+    let mut sources = Vec::new();
+    let mut activity = Vec::new();
+    let mut packets = BTreeMap::<_, Packet>::new();
+    let mut events = Vec::new();
+    let mut heard = BTreeSet::new();
+    for Capture {
+        mut source,
+        activity: host_activity,
+        packets: host_packets,
+        events: host_events,
+        unhashed_hearing,
+    } in captures
+    {
+        let host = sources.len();
+        source
+            .counts
+            .insert("detection_packets", host_packets.len() as u64);
+        for (hash, packet) in host_packets {
+            packets
+                .entry(hash)
+                .or_insert_with(|| Packet::new(packet.first_ms))
+                .merge(packet, host);
+        }
+        heard.extend(unhashed_hearing);
+        sources.push(source);
+        activity.push(host_activity);
+        events.push(host_events);
+    }
+    heard.extend(corescope_events::pool(&mut sources, events));
+    attach_detection(&mut sources, &activity, &packets, &heard);
+    sources
 }
 
 fn position(point: repeaternet_terrain::LonLat, source: &'static str) -> Position {
@@ -379,10 +428,24 @@ impl Packet {
             unknown_tx: BTreeSet::new(),
         }
     }
+
+    fn merge(&mut self, other: Self, host: usize) {
+        self.first_ms = self.first_ms.min(other.first_ms);
+        self.unknown_tx.extend(other.unknown_tx);
+        for (tx, heard) in other.transmitters {
+            let pooled = self.transmitters.entry(tx).or_insert_with(|| Heard {
+                first_host: host,
+                ..Heard::default()
+            });
+            pooled.complete_witness |= heard.complete_witness;
+            pooled.receivers.extend(heard.receivers);
+        }
+    }
 }
 
 #[derive(Default)]
 struct Heard {
+    first_host: usize,
     complete_witness: bool,
     receivers: BTreeSet<String>,
 }
@@ -391,105 +454,135 @@ struct Heard {
 struct Tally {
     opportunities: u32,
     heard: u32,
-    first_ms: Option<i64>,
+    reference: Option<(i64, usize)>,
+    hosts: BTreeSet<usize>,
 }
 
 fn attach_detection(
-    source: &mut Source,
-    activity: &BTreeMap<String, Vec<i64>>,
-    packets: BTreeMap<String, Packet>,
+    sources: &mut [Source],
+    activity: &[Activity],
+    packets: &BTreeMap<String, Packet>,
+    other_hearing: &BTreeSet<Pair>,
 ) {
-    let mut totals: BTreeMap<(&str, &str), Tally> = BTreeMap::new();
-    let mut excluded_ambiguity = 0;
-    let mut excluded_incomplete = 0;
+    let mut totals: BTreeMap<Pair, Tally> = BTreeMap::new();
+    let mut heard_pairs = other_hearing.clone();
+    let mut excluded_ambiguity = vec![0; sources.len()];
+    let mut excluded_incomplete = vec![0; sources.len()];
     for packet in packets.values() {
         let ms = packet.first_ms;
-        let receivers: Vec<_> = activity
+        let receivers: Vec<Vec<_>> = sources
             .iter()
-            .filter_map(|(rx, times)| {
-                let index = times.partition_point(|&time| time < ms.saturating_sub(ACTIVE_MS));
-                let active = times
-                    .get(index)
-                    .is_some_and(|&time| time <= ms.saturating_add(ACTIVE_MS));
-                let position = active
-                    .then(|| source.nodes[rx].position(ms, false))
-                    .flatten()?;
-                Some((rx.as_str(), position.point))
+            .zip(activity)
+            .map(|(source, activity)| {
+                activity
+                    .iter()
+                    .filter_map(|(rx, times)| {
+                        let index =
+                            times.partition_point(|&time| time < ms.saturating_sub(ACTIVE_MS));
+                        let active = times
+                            .get(index)
+                            .is_some_and(|&time| time <= ms.saturating_add(ACTIVE_MS));
+                        let position = active
+                            .then(|| source.nodes[rx].position(ms, false))
+                            .flatten()?;
+                        Some((rx.as_str(), position.point))
+                    })
+                    .collect()
             })
             .collect();
         for (tx, heard) in &packet.transmitters {
+            heard_pairs.extend(heard.receivers.iter().map(|rx| (tx.clone(), rx.clone())));
             if !heard.complete_witness {
-                excluded_incomplete += 1;
+                excluded_incomplete[heard.first_host] += 1;
                 continue;
             }
-            let Some(position) = source.nodes[tx].position(ms, false) else {
-                continue;
-            };
-            for &(rx, rx_point) in &receivers {
-                if tx == rx || distance(position.point, rx_point) > MAX_DETECTION_M {
+            let mut candidates = BTreeMap::<&str, Vec<usize>>::new();
+            for (host, (source, receivers)) in sources.iter().zip(&receivers).enumerate() {
+                let Some(position) = source.nodes.get(tx).and_then(|n| n.position(ms, false))
+                else {
                     continue;
+                };
+                for &(rx, rx_point) in receivers {
+                    if tx != rx && distance(position.point, rx_point) <= MAX_DETECTION_M {
+                        candidates.entry(rx).or_default().push(host);
+                    }
                 }
+            }
+            for (rx, hosts) in candidates {
                 let received = heard.receivers.contains(rx);
                 if !received && packet.unknown_tx.contains(rx) {
-                    excluded_ambiguity += 1;
+                    excluded_ambiguity[hosts[0]] += 1;
                     continue;
                 }
-                let tally = totals.entry((tx, rx)).or_default();
+                let tally = totals.entry((tx.clone(), rx.into())).or_default();
                 tally.opportunities += 1;
                 tally.heard += u32::from(received);
-                tally.first_ms = Some(tally.first_ms.map_or(ms, |first| first.min(ms)));
+                let reference = (ms, hosts[0]);
+                tally.reference = Some(
+                    tally
+                        .reference
+                        .map_or(reference, |first| first.min(reference)),
+                );
+                tally.hosts.extend(hosts);
             }
         }
     }
 
-    source.counts.insert(
-        "detection_excluded_incomplete_witnesses",
-        excluded_incomplete,
-    );
-    source.counts.insert(
-        "detection_excluded_ambiguous_receiver_opportunities",
-        excluded_ambiguity,
-    );
-    source
-        .counts
-        .insert("detection_packets", packets.len() as u64);
-    source.counts.insert(
-        "detection_eligible_opportunities",
-        totals
-            .values()
-            .map(|tally| u64::from(tally.opportunities))
-            .sum(),
-    );
-    source.counts.insert(
-        "detection_eligible_heard",
-        totals.values().map(|tally| u64::from(tally.heard)).sum(),
-    );
+    for ((source, ambiguity), incomplete) in sources
+        .iter_mut()
+        .zip(excluded_ambiguity)
+        .zip(excluded_incomplete)
+    {
+        source.counts.insert(
+            "detection_excluded_ambiguous_receiver_opportunities",
+            ambiguity,
+        );
+        source.counts.insert("detection_eligible_opportunities", 0);
+        source.counts.insert("detection_eligible_heard", 0);
+        source
+            .counts
+            .insert("detection_excluded_incomplete_witnesses", incomplete);
+    }
     for ((tx, rx), tally) in totals {
+        let (ms, host) = tally.reference.expect("tally has an opportunity");
+        let counts = &mut sources[host].counts;
+        *counts.get_mut("detection_eligible_opportunities").unwrap() +=
+            u64::from(tally.opportunities);
+        *counts.get_mut("detection_eligible_heard").unwrap() += u64::from(tally.heard);
         let detection = Detection {
             heard: tally.heard,
             opportunities: tally.opportunities,
             basis: DETECTION_BASIS.into(),
         };
-        let last_hop = (tx.to_owned(), rx.to_owned(), Evidence::CorescopeLastHop);
-        let zero_hop = (tx.to_owned(), rx.to_owned(), Evidence::CorescopeZeroHop);
-        let measured = if source.links.contains_key(&last_hop) {
-            last_hop
-        } else {
-            zero_hop
-        };
-        if tally.heard == 0 && tally.opportunities >= MIN_MISSES {
-            let group = source
+        if tally.heard == 0
+            && tally.opportunities >= MIN_MISSES
+            && !heard_pairs.contains(&(tx.clone(), rx.clone()))
+        {
+            let witness_sources = tally
+                .hosts
+                .into_iter()
+                .map(|i| sources[i].id.clone())
+                .collect();
+            let group = sources[host]
                 .links
-                .entry((
-                    tx.to_owned(),
-                    rx.to_owned(),
-                    Evidence::CorescopeNonDetection,
-                ))
+                .entry((tx, rx, Evidence::CorescopeNonDetection))
                 .or_default();
             group.detection = Some(detection);
-            group.opportunity_ms = tally.first_ms;
-        } else if let Some(group) = source.links.get_mut(&measured) {
-            group.detection = Some(detection);
+            group.opportunity_ms = Some(ms);
+            group.witness_sources = witness_sources;
+        } else {
+            for evidence in [Evidence::CorescopeLastHop, Evidence::CorescopeZeroHop] {
+                let key = (tx.clone(), rx.clone(), evidence);
+                if let Some((_, group)) = sources
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(host, source)| Some((host, source.links.get_mut(&key)?)))
+                    .max_by_key(|(host, group)| (group.samples.len(), std::cmp::Reverse(*host)))
+                {
+                    group.detection = Some(detection);
+                    break;
+                }
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Fetch shared terrain and sample one projected chord per undirected pair.
+//! Fetch shared terrain and sample projected chords for undirected links.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use geo::{BoundingRect, Intersects, Line, Rect, unary_union};
+use geo::{BoundingRect, Distance, Haversine, Intersects, Line, Rect, unary_union};
 use repeaternet_providers::sources::{
     DownloadArea, FetchedTiles, PlanOptions, Product, ProviderRegistry, SourceChoice, SourcePlan,
     TerrainDownloader, TileLimits,
@@ -31,6 +31,7 @@ use crate::{
 const CORRIDOR_HALF_WIDTH_M: f64 = 300.0;
 const MAX_MISSING_FRACTION: f64 = 0.02;
 const MAX_GAP_SAMPLES: usize = 5;
+const SAME_ENDPOINT_M: f64 = 5.0;
 
 struct Chord<'a> {
     id: String,
@@ -89,6 +90,17 @@ fn ordered_ends(link: &LinkRecord) -> [&Endpoint; 2] {
     }
 }
 
+fn matching_endpoints(a: &LinkRecord, b: &LinkRecord) -> bool {
+    a.region == b.region
+        && ordered_ends(a)
+            .into_iter()
+            .zip(ordered_ends(b))
+            .all(|(a, b)| {
+                Haversine.distance(geo::Point::new(a.lon, a.lat), geo::Point::new(b.lon, b.lat))
+                    <= SAME_ENDPOINT_M
+            })
+}
+
 fn exclusion(link: &LinkRecord) -> Option<&'static str> {
     [
         "over_300km",
@@ -133,10 +145,31 @@ fn group_links(links: &[LinkRecord]) -> Result<BTreeMap<TerrainKey, Vec<Chord<'_
         println!("Skipped {count} links ({reason})");
     }
 
-    let mut batches = BTreeMap::<_, Vec<_>>::new();
+    let mut paths = Vec::new();
     for (id, mut links) in groups {
-        // Prefer one observed position pair over a non-detection if they differ.
         links.sort_unstable_by(|a, b| b.n.cmp(&a.n).then(a.link_id.cmp(&b.link_id)));
+        let mut positions = Vec::<Vec<&LinkRecord>>::new();
+        for link in links {
+            if let Some(group) = positions
+                .iter_mut()
+                .find(|group| group.iter().all(|other| matching_endpoints(link, other)))
+            {
+                group.push(link);
+            } else {
+                positions.push(vec![link]);
+            }
+        }
+        for (i, links) in positions.into_iter().enumerate() {
+            let path_id = if i == 0 {
+                id.clone()
+            } else {
+                format!("{id}~{}", i + 1)
+            };
+            paths.push((path_id, links));
+        }
+    }
+    let mut batches = BTreeMap::<_, Vec<_>>::new();
+    for (id, links) in paths {
         let [a, b] = ordered_ends(links[0]);
         let norway = links[0].region == Region::Norway;
         let lon = a.lon + ((b.lon - a.lon + 180.0).rem_euclid(360.0) - 180.0) / 2.0;
@@ -596,6 +629,67 @@ pub fn run(links: &Path, work: &Path, max_download_gb: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::{Evidence, Radio};
+
+    #[test]
+    fn profiles_split_conflicting_coordinates_and_share_nearby_reverse_links() {
+        let endpoint = |node: &str, lat| Endpoint {
+            node: node.into(),
+            lat,
+            lon: 10.0,
+            pos_source: "node_snapshot".into(),
+            pos_precision_m: None,
+            altitude_m: None,
+            role: None,
+            flags: Vec::new(),
+        };
+        let main = LinkRecord {
+            schema: SCHEMA_VERSION,
+            link_id: "main".into(),
+            source: "corescope:a.example.test".into(),
+            witness_sources: Vec::new(),
+            evidence: Evidence::CorescopeLastHop,
+            region: Region::Norway,
+            tx: endpoint("a", 60.0),
+            rx: endpoint("b", 60.05),
+            distance_m: 5_560.0,
+            radio: Radio::default(),
+            n: 10,
+            first_ms: None,
+            last_ms: None,
+            rssi_dbm: None,
+            snr_db: None,
+            signal_dbm: None,
+            noise_dbm: None,
+            receiver_noise_floor_dbm: None,
+            detection: None,
+            flags: Vec::new(),
+        };
+        let mut reverse = main.clone();
+        reverse.link_id = "reverse".into();
+        reverse.n = 2;
+        std::mem::swap(&mut reverse.tx, &mut reverse.rx);
+        reverse.rx.lat += 0.00003;
+        let mut moved = main.clone();
+        moved.link_id = "moved".into();
+        moved.source = "corescope:b.example.test".into();
+        moved.n = 5;
+        moved.tx.lat += 0.003;
+        let links = [moved, reverse, main];
+        let grouped = group_links(&links).unwrap();
+        let chords: Vec<_> = grouped.values().flatten().collect();
+        assert_eq!(chords.len(), 2);
+        assert_eq!(chords[0].id, "a~b");
+        let members: Vec<_> = chords[0]
+            .links
+            .iter()
+            .map(|link| link.link_id.as_str())
+            .collect();
+        assert_eq!(members, ["main", "reverse"]);
+        assert_eq!(chords[1].id, "a~b~2");
+        assert_eq!(chords[1].links[0].link_id, "moved");
+        assert_eq!(chords[1].ends[0].lat, links[0].tx.lat);
+    }
 
     #[test]
     fn fills_short_gaps_and_rejects_long_ones() {

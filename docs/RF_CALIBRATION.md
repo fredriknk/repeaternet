@@ -42,10 +42,12 @@ no stage may read or write `%LOCALAPPDATA%\RepeaterNet\data`.
 `profiles` and `predict` accept `--links <path>` and default to
 `<work>/dataset/links.jsonl`. Profiles exclude distances outside 30 m to 150 km,
 self-links, and links or endpoints flagged `over_300km`, `default_position`,
-`self_link` or `mqtt_suspect`. CoreScope non-detections are eligible. The
-lexically ordered node pair forms `path_id = a~b`. If positions differ
-between eligible records for a pair, the record with the most receptions
-supplies the endpoints, with ties broken by link ID.
+`self_link` or `mqtt_suspect`. CoreScope non-detections are eligible. Records
+for an undirected pair share a profile when they use the same terrain region
+and every corresponding endpoint is within 5 m. The record with the most
+receptions supplies the endpoints, with ties broken by link ID. The
+lexically ordered node pair forms `path_id = a~b`. Additional groups for the
+same pair use `a~b~2`, `a~b~3` and so on.
 
 The midpoint of each path selects the planner's Norwegian UTM zone
 (EPSG:25832, 25833 or 25835) or the local WGS84 UTM zone. The downloader
@@ -95,7 +97,7 @@ Committed docs, tests and fixtures contain only aggregates or synthetic data.
 
 | Source | Evidence | Signal | Radio |
 | --- | --- | --- | --- |
-| CoreScope (`corescope.eth0.no`, Norway, and `analyzer.on8ar.eu`, Benelux) | Observer receptions. The final entry in `resolved_path` is the last relay. For an empty path, the advert sender is the transmitter (zero hop). | RSSI and SNR per reception | Observer snapshot `radio` string `freq,bw,sf,cr` (869.618 MHz, 62.5 kHz, SF8 in Norway) and `noise_floor` |
+| CoreScope snapshots from Norway, Benelux, Denmark and Rhineland | Observer receptions. The final entry in `resolved_path` is the last relay. For an empty path, the advert sender is the transmitter (zero hop). | RSSI and SNR per reception | Observer snapshot `radio` string `freq,bw,sf,cr` (869.618 MHz, 62.5 kHz, SF8 in Norway) and `noise_floor` |
 | CoreScope flood routes | Decoded advert sender-to-first-relay and relay-to-relay hops | Detection count only | Receiver observer radio, otherwise the instance's most common observer configuration |
 | CoreScope TRACE and observer neighbour reports | Directed TRACE hops and neighbours heard by a reporting observer | Receiver SNR | Same radio fallback as flood routes |
 | Meshtastic map captures (`map.868.no` Norway, others worldwide) | Gateway receptions with a confirmed transmitter, traceroute legs, neighbour reports | Gateway RSSI and SNR. Traceroutes and neighbours have SNR only. | Node `radios` history (preset, region, sometimes TX power) |
@@ -121,11 +123,13 @@ subcommand reads its snapshot separately.
 ### File contracts
 
 [`dataset.rs`](../rust/crates/rf-calibration/src/dataset.rs) defines the JSONL
-records. All records currently carry schema version 2.
+records. All records currently carry schema version 3.
 
-- `links.jsonl` has one record per directed transmitter–receiver pair,
-  capture source and evidence type, sorted by `link_id`. The source names
-  use the host from the capture instance table. Self links and receptions
+- `links.jsonl` has records by directed transmitter–receiver pair and
+  evidence type, sorted by `link_id`. Meshtastic records are per source.
+  CoreScope events are deduplicated across sources and pooled when
+  corresponding endpoints in the source series are within 5 m. Conflicting
+  positions produce separate records. Self links and receptions
   without two valid positions are excluded. Endpoint coordinates, roles,
   radio context, distance and region come from the middle reception in
   time order (the later of the two middle receptions for an even count).
@@ -141,8 +145,11 @@ records. All records currently carry schema version 2.
   p10, median, p90 and median absolute deviation (MAD × 1.4826).
   Quantiles interpolate linearly between adjacent sorted samples. A
   quantity with no samples is null.
-- The capture hostname is part of `source`, including for
-  `corescope-capture-<host>.sqlite3` snapshots.
+- The capture hostname is part of `source`, which identifies the snapshot
+  supplying the reference endpoints and metadata. CoreScope
+  `witness_sources` lists all hosts that contributed events, including
+  duplicate witnesses. For non-detections it lists the active observer hosts
+  contributing eligible opportunities.
   `receiver_noise_floor_dbm` carries the observer's configured floor at the
   reference time when available.
 - `nodes.jsonl` has one record per source and pseudonym, sorted by that
@@ -181,6 +188,11 @@ Before this rule, direct-routed pairs had measured excess loss
 anti-correlated with every engine (r = −0.46). The receiver is
 `observer_id`. Keys are case-insensitive.
 
+Uploads with the same transmitter, receiver, packet hash and observer
+are compared across hosts. When one host recorded repeat receptions under
+that key, retain the largest number of copies recorded by any one host.
+Rows without a packet hash cannot be matched across hosts.
+
 `short_relay_prefix` marks links where the relay was resolved from a
 one-byte hash, which is often ambiguous. `implausible_signal` marks links
 received more strongly than free space allows with a 42 dBm budget
@@ -208,7 +220,7 @@ It cannot establish the SNR measured at the receiving end of a directed hop.
 
 ### CoreScope detection
 
-For each instance, group observations by `packet_hash`. A transmitter
+Across all CoreScope instances, group observations by `packet_hash`. A transmitter
 needs a received witness with an explicit zero-hop sender or a fully
 resolved path whose final entry names it. A partial path with a known last
 hop still supplies signal measurements and can confirm that an observer
@@ -216,18 +228,21 @@ heard an otherwise eligible transmission. A transmitter/hash witnessed
 only through partial paths is excluded from the opportunity count.
 
 Count at most one opportunity per transmitter, observer and hash. Both
-nodes must have a valid position within 100 km of each other at the
-earliest recorded `first_seen` for that hash. The distinct receiving
-observer must have logged any RX row within ±120 seconds of that first
-sighting. Count `heard` if that observer logged a copy attributable to the
-same transmitter. If the observer logged the hash with an unknown
+nodes must have valid positions within 100 km of each other at the
+earliest recorded `first_seen` across hosts for that hash. The distinct
+receiving observer must have logged any RX row within ±120 seconds of that
+first sighting on a host with both positions. Count `heard` if that observer
+logged a copy attributable to the same transmitter on any host. If the
+observer logged the hash with an unknown
 transmitter and no copy attributable to this transmitter, exclude that
 ambiguous opportunity. Activity and hearing do not require valid signal
 metrics.
 
 Publish the pair's pooled `detection` on its last-hop record or, when only
 a zero-hop record exists, there. With at least 20 opportunities and zero
-heard, publish the tally as `corescope_non_detection` with `n = 0`, null
+heard, publish the tally as `corescope_non_detection` if no host has an
+attributable last-hop, zero-hop, relay or TRACE reception for that pair.
+Non-detections have `n = 0`, null
 signal summaries and null reception timestamps. Each pair's tally appears
 at most once in the link output.
 
@@ -237,7 +252,8 @@ at most once in the link output.
 For adverts, the sender also supplies the first hop. Each encoded endpoint
 requires at least two bytes of hash and a matching, unique located key from
 the node snapshots. The final relay-to-observer reception stays in the
-observer series. Count each witnessed directed pair once per packet hash.
+observer series. Count each witnessed directed pair once per packet hash
+across all hosts.
 Relay rows have null signal summaries, `detection.heard = n`, and
 `detection.opportunities = 0` for an unknown denominator. The fit excludes
 `implausible_distance` when free-space loss alone exceeds the 42 dBm
@@ -246,10 +262,12 @@ maximum plausible budget minus the demodulation floor.
 `corescope_trace_hop` uses SNR entry i for the directed pair at i−1 and i.
 Entry 0 has an unknown transmitter. A pair is accepted when exactly one
 directed assignment from the located hash candidates is within 100 km, the
-existing CoreScope opportunity radius. Repeated traces contribute to the
-pair's SNR statistics. `corescope_neighbor_report` uses the reported
+existing CoreScope opportunity radius. Count a packet hash, hop index and
+directed pair once across hosts. Distinct traces and hop indices contribute
+to the pair's SNR statistics. `corescope_neighbor_report` uses the reported
 neighbour's key and the observer's SNR, timestamped by the report time
-(or receipt time) less its reported age. Older databases without either
+(or receipt time) less its reported age. Identical observer, neighbour and
+report-time keys count once across hosts. Older databases without either
 table contribute zero rows for that source.
 
 The receiver's observer radio takes precedence. Missing settings use the
@@ -308,7 +326,9 @@ A spread greater than 200 m within a source triggers `moved`.
 precision bits. Use `unknown_precision` if a radius is unavailable.
 
 A link gets `few_samples` for fewer than five receptions. For the other
-link flags, one qualifying reception suffices. `over_300km` uses the
+link flags, one qualifying reception suffices. CoreScope links over 100 km
+get `over_100km`. They remain eligible by default and can be dropped with
+`--exclude-flag over_100km` for a sensitivity run. `over_300km` uses the
 reception-time positions, or the latest-position distance rule for a
 Meshtastic neighbour report. `mqtt_suspect` uses the capture's
 `measurement_flags` view, which flags neighbour rows with zero SNR,
@@ -353,7 +373,8 @@ The default report adds sections for each new evidence type alongside the
 existing fit. The relay fit can use observer measurements and non-detections
 as anchors. TRACE and neighbour SNR each have their own fit block.
 Configured observer noise normalises SNR to a common noise reference, and
-node offsets absorb unknown receiver noise. Use `--evidence` to select the
+node offsets absorb unknown receiver noise. Receiver metadata and measured
+noise fallbacks use the link's reference source. Use `--evidence` to select the
 records included in a run.
 
 ## Engines
@@ -475,7 +496,10 @@ diffraction separately. [ITU-R P.526-16 §4.5.2](https://www.itu.int/rec/R-REC-P
 
 - Engines are compared on the same links. A configuration is
   `engine · surface · clutter · step · k`. Antenna heights are fitted per node
-  in-sample and set from the role prior for held-out predictions.
+  in-sample and set from the role prior for held-out predictions. Each directed
+  pair supplies one term per fit block and new CoreScope evidence type.
+  When records compete for a term, choose the largest eligible series with
+  predictions from all compared configurations.
 - **Held-out prediction.** Nodes are assigned to 20 km blocks, and blocks to
   five folds. For each pair of folds {k, j}, the test links are those whose
   endpoints lie in folds k and j, and the fit uses only links touching neither
@@ -484,7 +508,11 @@ diffraction separately. [ITU-R P.526-16 §4.5.2](https://www.itu.int/rec/R-REC-P
 - **Primary score.** This is the mean held-out log predictive density per link
   under N(μ, σ² + σ_tx² + σ_rx²). Heard links contribute a density, and
   never-heard pairs contribute `log Φ((bound − μ)/s)`. Scores are reported as
-  paired differences against the planner's current configuration. The standard
+  paired differences against Bullington DTM at k = 1 and the native step
+  (10 m in Norway, 30 m elsewhere), with `--baseline` available as an override.
+  For each CoreScope host, the report includes paired differences and scored
+  and paired link counts using the same folds. A shared link appears once in
+  the regional fit and under each witness host in the breakdown. The standard
   error ignores clustering by node, so read it as a lower bound.
 - **Also reported:** AUC for heard against never-heard links, and bias, RMSE
   and sd of held-out errors on heard links. These are truncated, because only
