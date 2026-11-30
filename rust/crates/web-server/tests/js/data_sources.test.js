@@ -166,14 +166,15 @@ test('legacy RF settings inherit calibrated defaults while explicit model choice
   assert.equal(current.model_correction_db, 0);
 });
 
-test('terrain source and fallback round-trip through plan and load and record an edit', () => {
+test('ground and clutter source choices round-trip through plan and load and record an edit', () => {
   const elements = new Map(), actions = [];
   const $ = id => {
     if (!elements.has(id)) elements.set(id, {
       set value(value) { this.textValue = String(value); },
       get value() { return this.textValue; },
+      get selectedOptions() { return this.options.filter(option => option.value === this.value); },
       validity: { valid: true }, replaceChildren(...options) { this.options = options; },
-      removeAttribute() {}, click() {},
+      setAttribute() {}, removeAttribute() {}, click() {},
     });
     return elements.get(id);
   };
@@ -183,9 +184,10 @@ test('terrain source and fallback round-trip through plan and load and record an
     planEndpoint: name => name === 'a' ? [59, 10] : [60, 11],
     routeMode: 'endpoints', meshClients: [], meshPaint: {},
     dataSources: { terrain: [
-      { id: 'local', name: 'Local elevation', resolution_m: 2, coverage: { type: 'global' } },
-      { id: 'regional', name: 'Regional', resolution_m: 1, region: 'Norway', coverage: { type: 'bbox', bbox: [4, 57.9, 31.3, 71.3] } },
-      { id: 'off', name: 'Disabled', resolution_m: 4, enabled: false },
+      { id: 'local', name: 'Local elevation', products: ['dtm'], resolution_m: 2, coverage: { type: 'global' } },
+      { id: 'regional', name: 'Regional', products: ['dtm', 'dom'], resolution_m: 1, region: 'Norway', coverage: { type: 'bbox', bbox: [4, 57.9, 31.3, 71.3] } },
+      { id: 'surface', name: 'Surface model', products: ['dom'], region: 'Brazil', resolution_m: 4 },
+      { id: 'off', name: 'Disabled', products: ['dom'], resolution_m: 4, enabled: false },
     ] },
     mapEditsLocked: () => false,
     recordEdit: () => actions.push('recordEdit'),
@@ -201,29 +203,37 @@ test('terrain source and fallback round-trip through plan and load and record an
     section('const defaultTerrainOptions =', 'let dataSources =') +
     section('function sourceCoverageBoxes(', 'function sourceRingIntersectsView(') +
     section('function sourceCoverageBounds(', 'function setTerrainDomNote(') +
-    section('function plan(){', 'async function applyHistory('), context,
+    section('function loadTerrainOptions(', 'async function applyHistory('), context,
   );
   const basePlan = { a: [55, 10], b: [56, 11], rf: {}, candidates: {} };
   context.load(basePlan);
   assert.deepEqual($('terrain-source').options.map(option => option.value), ['auto', 'local', 'regional']);
   assert.deepEqual($('terrain-source').options.slice(1).map(option => option.text),
     ['Local elevation · 2 m · Global', 'Regional · 1 m · Norway'], 'regions label coverage instead of bounds');
+  assert.deepEqual($('terrain-dom-source').options.map(option => option.value), ['auto', 'regional', 'surface', 'none']);
   actions.length = 0;
+  $('terrain-dom-source').value = 'surface';
   $('terrain-source').value = 'local';
   $('terrain-fallback').checked = false;
   context.editTerrainControls({ target: { id: 'terrain-source' } });
   assert.deepEqual(actions, ['recordEdit', 'invalidate', 'scheduleCoverageCheck']);
   assert.equal(context.plan().terrain.source, 'local');
+  assert.equal(context.plan().terrain.dom_source, 'surface');
   assert.equal(context.plan().terrain.fallback, false);
 
   context.load(structuredClone(context.plan()));
   assert.equal($('terrain-source').value, 'local');
+  assert.equal($('terrain-dom-source').value, 'surface');
   assert.equal($('terrain-fallback').checked, false);
   assert.equal($('terrain-fallback-label').hidden, false);
   context.load(basePlan);
   assert.equal(context.plan().terrain.source, 'auto', 'a plan without a source resets a previous pin');
   assert.equal(context.plan().terrain.fallback, true);
   assert.equal($('terrain-fallback-label').hidden, true);
+  assert.equal($('terrain-dom-source').value, 'auto');
+  context.load({ ...basePlan, terrain: { include_dom: false } });
+  assert.equal($('terrain-dom-source').value, 'none');
+  assert.ok(!Object.hasOwn(context.plan().terrain, 'include_dom'));
 });
 
 test('a preview response is stale as soon as route changes schedule the next preview', async () => {
@@ -252,7 +262,7 @@ test('a preview response is stale as soon as route changes schedule the next pre
   assert.match(copy.textContent, /Checking sources/);
 
   timers.values().next().value();
-  requests[1].resolve({ summary: 'New route', dom_available: false, sources: [
+  requests[1].resolve({ summary: 'New route', dom_available: false, dom_unavailable_reason: 'No surface terrain source covers this area.', sources: [
     { name: 'Surface DEM', surface_model: true, role: 'primary' },
     { name: 'Backup DSM', surface_model: true, role: 'fallback' },
   ] });

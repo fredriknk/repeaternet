@@ -199,6 +199,17 @@ the selector describes which providers cover the route and which may fill gaps.
 Choose a specific provider to prefer it, then use **Fill gaps from other
 sources** to control whether the planner can use other providers as needed.
 
+**Clutter source (DOM)** defaults to **Automatic · best available**. It follows
+the terrain source and gap-filling settings when choosing eligible surface
+models. You can select a specific surface model independently, including a
+custom WCS or local GeoTIFF source. A specific clutter source leaves gaps where
+it lacks data. The estimate reports how many pixels fall outside its coverage.
+Choose **None · no terminal clutter** to prepare ground terrain only.
+Surface elevations describe trees and buildings around sites that use P.2108
+terminal clutter. The default diffraction setting uses ground elevations.
+Prepare terrain again after changing the source. A specific source or
+**None** replaces earlier downloaded surface tiles.
+
 If a terrain check overlaps a save and the route inputs change, the planner
 checks terrain again once the save finishes.
 
@@ -212,10 +223,8 @@ soon as the tiles are ready.
 
 Under **Download options**, **Requested resolution · m** defaults to 10 m.
 **Coarsen automatically to stay within the pixel budget** allows larger pixels
-when needed. **Also download surface terrain** is enabled in a new project.
-When surface elevation is unavailable, the Terrain step explains why and the
-estimate includes ground tiles only. Surface tiles increase disk usage when
-available.
+when needed. When no surface elevation is available, the Terrain step explains
+why and the estimate includes ground tiles only.
 
 Expand **Upload your own terrain files** to use local GeoTIFFs. **＋ Add ground
 terrain** accepts bare-earth DTM tiles. **＋ Add surface terrain** accepts optional
@@ -930,11 +939,27 @@ clearance predictions can differ from results calculated with bare-earth
 elevation, especially in forests and built-up areas.
 
 Use **Add source** for a WCS service, a single cloud-optimized GeoTIFF (COG),
-a tiled COG collection, XYZ/WMTS map tiles, or a WMS map. Use **Test** on an
+a tiled COG collection, local GeoTIFF files, XYZ/WMTS map tiles, or a WMS map.
+Use **Test** on an
 enabled terrain provider to check a small area around the map centre. Use
 **Preview** on a map layer to display it briefly. You can disable built-in
 sources and edit or remove custom ones. A plan that pins a disabled or removed
 source needs a new selection before estimating terrain again.
+
+To use your own surface model, open **Add source** and select **Local GeoTIFF
+files** or **WCS**. Enable **Surface (DOM)** and give the source a name,
+attribution, native resolution and coverage. For WCS, enter the endpoint and
+the surface coverage name. For local files, save the source to enable **Add
+GeoTIFF files…**. You can select multiple files of up to 512 MiB each. Files
+can use a supported geographic or projected CRS. The planner resamples them
+to each project's grid. **Use bounds of the files** fills in the coverage
+bounding box. Save the source to apply that box, then select it under
+**Route → Terrain → Clutter source (DOM)**.
+
+Each local product uses a directory under `local-sources/` next to
+`providers.json`. You can also copy GeoTIFFs directly into that directory on
+the server. **Remove** deletes a file from the shared source. Data already
+prepared for a project remains in that project's terrain.
 
 The registry stores custom definitions in `providers.json` under the server's
 data directory. Set `RF_PLANNER_PROVIDERS_FILE` to use another path. The version
