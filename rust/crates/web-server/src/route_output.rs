@@ -209,6 +209,7 @@ pub fn build(
         "route": [], "links": [], "diagnostics": result.diagnostics,
         "elapsed_seconds": result.elapsed.as_secs_f64(), "search_complete": complete,
         "requested_path_count": 1, "achieved_path_count": 1, "rf_settings": inputs.rf_payload,
+        "propagation": inputs.propagation,
         "candidates": result.candidates.iter().map(|item| site(item, transform)).collect::<Vec<_>>(),
         "active_alternative_id": null, "alternatives": [],
     });
@@ -332,6 +333,7 @@ pub fn summary(payload: &Value, plan: &str, terrain: &Value) -> Value {
         "search_complete",
         "active_alternative_id",
         "alternatives",
+        "propagation",
     ] {
         summary[key] = payload[key].clone();
     }

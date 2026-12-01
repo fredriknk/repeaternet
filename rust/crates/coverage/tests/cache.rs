@@ -77,6 +77,7 @@ fn source() -> Site {
     let mut source = Site::new("router", 500_000.0, 6_500_000.0);
     source.kind = SiteKind::Router;
     source.antenna_height_m = 30.0;
+    source.terminal_clutter = TerminalClutter::None;
     source
 }
 

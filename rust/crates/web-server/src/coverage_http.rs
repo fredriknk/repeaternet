@@ -106,7 +106,7 @@ async fn evaluate(
         let start = Instant::now();
         let (terrain, revision) = open_coverage_terrain(&context)?;
         let transform = Transformer::new(terrain.crs()).map_err(terrain_invalid)?;
-        let rf = route_inputs::rf(&route["rf_settings"])?;
+        let rf = route_inputs::rf(&route["rf_settings"], context.coverage_model())?;
         let evaluator = CoverageEvaluator::new(&terrain, &rf, &transform);
         let mut sources = select_sources(&sites, &sites, &settings).map_err(terrain_invalid)?;
         let area = resolve_area(&settings, &transform, &sources, &sites, corridor, map_bounds)

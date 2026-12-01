@@ -19,6 +19,7 @@ import math
 import os
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -147,22 +148,22 @@ def build_observations(links: list[dict], nodes_meta: dict) -> tuple[list[dict],
     """Turn link records into censored link-level observations."""
     drops: dict[str, int] = defaultdict(int)
     # Receiver noise from detected links (median of per-link noise medians).
-    noise_by_rx: dict[str, list[float]] = defaultdict(list)
+    noise_by_rx: dict[tuple[str, str], list[float]] = defaultdict(list)
     for rec in links:
         if rec.get("noise_dbm"):
-            noise_by_rx[rec["rx"]["node"]].append(rec["noise_dbm"]["median"])
+            noise_by_rx[rec["source"], rec["rx"]["node"]].append(rec["noise_dbm"]["median"])
     # Reference detection rate per receiver: what a strong link achieves.
-    ref_p: dict[str, float] = {}
-    strong: dict[str, list[float]] = defaultdict(list)
+    ref_p: dict[tuple[str, str], float] = {}
+    strong: dict[tuple[str, str], list[float]] = defaultdict(list)
     for rec in links:
         det = rec.get("detection")
         snr = rec.get("snr_db")
         if det and det["opportunities"] >= 20 and snr and snr["median"] > 5:
-            strong[rec["rx"]["node"]].append(det["heard"] / det["opportunities"])
+            strong[rec["source"], rec["rx"]["node"]].append(det["heard"] / det["opportunities"])
     for rx, ps in strong.items():
         ref_p[rx] = float(np.quantile(ps, 0.9))
 
-    best: dict[tuple, dict] = {}
+    observations = []
     for rec in links:
         ok, why = usable(rec)
         if not ok:
@@ -173,18 +174,16 @@ def build_observations(links: list[dict], nodes_meta: dict) -> tuple[list[dict],
             drops["no_signal"] += 1
             continue
         rx = rec["rx"]["node"]
+        receiver = (rec["source"], rx)
         evidence = rec["evidence"]
         sf = (rec.get("radio") or {}).get("sf")
-        if noise_by_rx.get(rx):
-            noise = float(np.median(noise_by_rx[rx]))
-        elif nodes_meta.get(rx, {}).get("noise_floor_dbm") is not None:
-            noise = float(nodes_meta[rx]["noise_floor_dbm"])
-        else:
-            noise = DEFAULT_NOISE_DBM
+        configured_noise = rec.get("receiver_noise_floor_dbm")
+        if configured_noise is None:
+            configured_noise = nodes_meta.get(receiver, {}).get("noise_floor_dbm")
+        noise = DEFAULT_NOISE_DBM if configured_noise is None else float(configured_noise)
+        if evidence != RELAY and noise_by_rx.get(receiver):
+            noise = float(np.median(noise_by_rx[receiver]))
         floor = noise + cm.detection_floor_snr(sf)
-        if evidence == RELAY:
-            receiver_noise = rec.get("receiver_noise_floor_dbm")
-            floor = (DEFAULT_NOISE_DBM if receiver_noise is None else receiver_noise) + cm.detection_floor_snr(sf)
         obs = {
             "link_id": rec["link_id"],
             "path_id": None,
@@ -194,6 +193,7 @@ def build_observations(links: list[dict], nodes_meta: dict) -> tuple[list[dict],
             "evidence": evidence,
             "floor": floor,
             "source": rec["source"],
+            "witness_sources": rec.get("witness_sources") or [rec["source"]],
             "region": rec["region"],
             "distance_m": rec["distance_m"],
             "tx_role": rec["tx"].get("role"),
@@ -207,7 +207,7 @@ def build_observations(links: list[dict], nodes_meta: dict) -> tuple[list[dict],
         }
         if rec["evidence"] == "corescope_non_detection":
             det = rec.get("detection") or {}
-            m_eff = det.get("opportunities", 0) * ref_p.get(rx, 0.5)
+            m_eff = det.get("opportunities", 0) * ref_p.get(receiver, 0.5)
             if m_eff < 5:
                 drops["non_detection_few_opportunities"] += 1
                 continue
@@ -216,10 +216,9 @@ def build_observations(links: list[dict], nodes_meta: dict) -> tuple[list[dict],
             obs.update(y=float("nan"), cens=1, bound=floor)
         elif evidence in CORE_SNR_BLOCKS:
             s = rec["snr_db"]
-            noise_floor = rec.get("receiver_noise_floor_dbm")
             # Express known receivers' SNR on a common noise reference. The
             # receive offset absorbs the noise contribution where it is unknown.
-            shift = 0.0 if noise_floor is None else float(noise_floor) - DEFAULT_NOISE_DBM
+            shift = 0.0 if configured_noise is None else float(configured_noise) - DEFAULT_NOISE_DBM
             obs.update(y=float(s["median"]) + shift, cens=0, bound=float("nan"))
             obs["sigma_t"] = max(s.get("mad") or 0.0, 1.0)
         elif block == "meshtastic_snr":
@@ -239,22 +238,28 @@ def build_observations(links: list[dict], nodes_meta: dict) -> tuple[list[dict],
             det = rec.get("detection")
             if det and det["opportunities"] >= 10:
                 p = det["heard"] / det["opportunities"]
-                p_adj = min(1.0, p / ref_p.get(rx, 1.0)) if ref_p.get(rx) else 1.0
+                reference = ref_p.get(receiver, 1.0)
+                p_adj = min(1.0, p / reference) if reference else 1.0
                 if p_adj < 0.95:
                     y = cm.censoring_corrected_mean(y, sigma_t, p_adj)
                     obs["censoring_corrected"] = True
             obs.update(y=y, cens=0, bound=float("nan"), sigma_t=sigma_t)
-        key = (obs["tx"], obs["rx"], block)
-        if evidence in NEW_EVIDENCE:
-            key += (evidence, rec["source"])
-        prev = best.get(key)
-        if prev is None or (obs["n"], obs["cens"] == 0) > (prev["n"], prev["cens"] == 0):
-            if prev is not None:
-                drops["duplicate_pair"] += 1
-            best[key] = obs
-        else:
-            drops["duplicate_pair"] += 1
-    return sorted(best.values(), key=lambda o: o["link_id"]), dict(drops)
+        observations.append(obs)
+    return observations, dict(drops)
+
+
+def observation_key(obs: dict) -> tuple:
+    evidence = obs["evidence"]
+    return (obs["tx"], obs["rx"], obs["block"], evidence if evidence in NEW_EVIDENCE else None)
+
+
+def select_observations(observations: list[dict], predicted: set[str]) -> list[dict]:
+    """Select one eligible record per fit term after checking prediction coverage."""
+    best = {}
+    for obs in sorted(observations, key=lambda o: (-o["n"], o["cens"] != 0, o["link_id"])):
+        if obs["link_id"] in predicted:
+            best.setdefault(observation_key(obs), obs)
+    return sorted(best.values(), key=lambda o: o["link_id"])
 
 
 def rx_role(rec: dict) -> str | None:
@@ -275,7 +280,7 @@ FREE_SPACE = "free_space|-|none|-|-"
 
 
 def config_key(p: dict) -> str:
-    return f"{p['engine']}|{p['surface']}|{p['clutter']}|{round(p["step_m"]):g}|{p["k_factor"]:.3g}"
+    return f"{p['engine']}|{p['surface']}|{p['clutter']}|{round(p['step_m']):g}|{p['k_factor']:.3g}"
 
 
 def load_predictions(pred_dir: Path, wanted: set[str]):
@@ -555,7 +560,8 @@ def main(argv=None) -> int:
     ap.add_argument("--evidence", default="", help="comma-separated evidence types to keep (default all)")
     ap.add_argument("--exclude-flag", action="append", default=[], help="also drop links with this flag")
     ap.add_argument("--report-name", default="report", help="output directory name under the work dir")
-    ap.add_argument("--baseline", default="rfcore_bullington|dtm|none|10|1", help="config the paired log-score differences are taken against")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="worker processes for config fits (1 = serial)")
+    ap.add_argument("--baseline", help="config prefix for paired log-score differences (default Bullington DTM at the region's native step and k=1)")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -567,7 +573,7 @@ def main(argv=None) -> int:
     links = list(read_jsonl(links_path))
     nodes_meta = {}
     if (work / "dataset" / "nodes.jsonl").exists():
-        nodes_meta = {n["node"]: n for n in read_jsonl(work / "dataset" / "nodes.jsonl")}
+        nodes_meta = {(n["source"], n["node"]): n for n in read_jsonl(work / "dataset" / "nodes.jsonl")}
     features = {}
     if (work / "path_features.jsonl").exists():
         features = {f["path_id"]: f for f in read_jsonl(work / "path_features.jsonl")}
@@ -640,25 +646,30 @@ def evaluate_region(region, evidence, obs_all, grids, path_of, configs, args, fe
         return None
     # Use links that every selected config predicts, so engines are compared
     # on the same set.
-    ids = {o["link_id"] for o in candidates}
+    key_of = {o["link_id"]: observation_key(o) for o in candidates}
+    n_candidates = len(set(key_of.values()))
+    predicted_keys = {
+        key_of[lid] for c in configs for lid in grids[c].keys() & key_of.keys()
+    }
     rconfigs = []
     for c in configs:
-        cov = len(ids & set(grids[c])) / len(ids)
+        covered = {key_of[lid] for lid in grids[c].keys() & key_of.keys()}
+        cov = len(covered) / len(predicted_keys) if predicted_keys else 0.0
         if cov < 0.8:
             print(f"[{region}] dropping {c}: covers {cov:.0%} of links", file=sys.stderr)
         else:
             rconfigs.append(c)
     common = set.intersection(*[set(grids[c]) for c in rconfigs]) if rconfigs else set()
-    robs = [o for o in robs_all if o["link_id"] in common]
+    robs = select_observations(robs_all, common)
     focus = [o for o in robs if evidence is None or o["evidence"] == evidence]
     reg = {
-        "n_candidates": len(candidates),
+        "n_candidates": n_candidates,
         "n_common": len(focus),
         "time_sigma_db": time_variability(focus),
         "configs": {},
     }
     if evidence is not None:
-        reg["instances"] = dict(Counter(o["source"] for o in candidates))
+        reg["instances"] = dict(Counter(host for o in focus for host in o["witness_sources"]))
     if not focus:
         return reg
     for o in robs:
@@ -666,35 +677,51 @@ def evaluate_region(region, evidence, obs_all, grids, path_of, configs, args, fe
     pos = node_positions(robs)
     folds = spatial_folds(pos, args.block_km, args.folds, args.seed)
     ref_cfg = next((c for c in rconfigs if c.startswith(args.reference)), rconfigs[0])
-    for cfg in rconfigs:
+
+    def config_grids(cfg):
         tot = np.stack([edge_fill(grids[cfg][o["link_id"]][0]) for o in robs])
         exc = np.stack([edge_fill(grids[cfg][o["link_id"]][1]) for o in robs])
         if np.isnan(tot).any():
             keep = ~np.isnan(tot).reshape(len(robs), -1).any(axis=1)
             print(f"[{region}] {cfg}: {np.sum(~keep)} links with missing predictions", file=sys.stderr)
-        r = evaluate_config(robs, tot, exc, folds, args, evidence=evidence)
-        reg["configs"][cfg] = r
-        print(
-            f"[{region}] {cfg:55s} n={r['n_observed']:4d} insample sd={r['in_sample']['sigma']:.2f} "
-            f"cv={fmt_block(r['cv'])} cfg={fmt_block(r['as_configured'])}",
-            file=sys.stderr,
-        )
+        return tot, exc
+
+    # Configs are independent fits, so evaluate them in worker processes and
+    # collect the results in config order to keep the report deterministic.
+    jobs = min(max(1, args.jobs), len(rconfigs))
+    pool = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None
+    try:
+        pending = []
+        for cfg in rconfigs:
+            tot, exc = config_grids(cfg)
+            if pool is None:
+                pending.append((cfg, evaluate_config(robs, tot, exc, folds, args, evidence=evidence)))
+            else:
+                pending.append((cfg, pool.submit(evaluate_config, robs, tot, exc, folds, args, evidence)))
+        for cfg, result in pending:
+            r = result if pool is None else result.result()
+            reg["configs"][cfg] = r
+            print(
+                f"[{region}] {cfg:55s} n={r['n_observed']:4d} insample sd={r['in_sample']['sigma']:.2f} "
+                f"cv={fmt_block(r['cv'])} cfg={fmt_block(r['as_configured'])}",
+                file=sys.stderr,
+                flush=True,
+            )
+    finally:
+        if pool is not None:
+            pool.shutdown()
     # Paired held-out log-score difference against the planner's current
     # engine, per block. SE ignores clustering by node, so read it as a floor.
-    base = next((c for c in rconfigs if c.startswith(args.baseline)), None)
-    if base:
-        ba = reg["configs"][base]["_arrays"]
-        for cfg in rconfigs:
-            arr = reg["configs"][cfg]["_arrays"]
-            for b, ls in arr["log_scores"].items():
-                if b not in ba["log_scores"]:
-                    continue
-                diff = ls - ba["log_scores"][b]
-                diff = diff[np.isfinite(diff)]
-                if diff.size > 1:
-                    reg["configs"][cfg]["cv"][b]["delta_log_score"] = float(diff.mean())
-                    reg["configs"][cfg]["cv"][b]["delta_log_score_se"] = float(diff.std(ddof=1) / np.sqrt(diff.size))
+    step = 10 if region == "norway" else 30
+    base = args.baseline
+    if base is None:
+        native = f"rfcore_bullington|dtm|none|{step}|1"
+        base = native if native in rconfigs else None
+    else:
+        base = next((c for c in rconfigs if c.startswith(base)), None)
+    if base is not None:
         reg["baseline_config"] = base
+    score_breakdown(reg, robs, focus, base)
     if evidence is not None:
         return reg
     # Bins for the reference config, in-sample and CV.
@@ -730,6 +757,50 @@ def terminal_clutter(f: dict | None) -> float:
     return max(vals) if vals else float("nan")
 
 
+def paired_score(diff: np.ndarray) -> dict:
+    diff = diff[np.isfinite(diff)]
+    return {
+        "n_paired": int(diff.size),
+        "delta_log_score": float(diff.mean()) if diff.size else None,
+        "delta_log_score_se": float(diff.std(ddof=1) / np.sqrt(diff.size)) if diff.size > 1 else None,
+    }
+
+
+def score_breakdown(reg: dict, obs: list[dict], focus: list[dict], baseline: str | None) -> None:
+    """Summarize the region's existing held-out scores for each witness host."""
+    configs = reg["configs"]
+    baseline_scores = configs[baseline]["_arrays"]["log_scores"] if baseline else {}
+    hosts = sorted({
+        host for o in focus for host in o["witness_sources"] if host.startswith("corescope:")
+    })
+    focus_ids = {o["link_id"] for o in focus}
+    by_host = {host: {} for host in hosts}
+    host_masks = {
+        host: np.array([o["link_id"] in focus_ids and host in o["witness_sources"] for o in obs])
+        for host in hosts
+    }
+    empty = np.full(len(obs), np.nan)
+    for config, result in configs.items():
+        log_scores = result["_arrays"]["log_scores"]
+        for block, cv in result["cv"].items():
+            scores = log_scores.get(block, empty)
+            diff = scores - baseline_scores.get(block, empty)
+            if block in baseline_scores:
+                cv.update(paired_score(diff))
+            for host, mask in host_masks.items():
+                members = mask & np.array([o["block"] == block for o in obs])
+                if not members.any():
+                    continue
+                terms = scores[members]
+                terms = terms[np.isfinite(terms)]
+                by_host[host].setdefault(config, {})[block] = {
+                    "n_scored": int(terms.size),
+                    "log_score": float(terms.mean()) if terms.size else None,
+                    **paired_score(diff[members]),
+                }
+    reg["corescope_hosts"] = by_host
+
+
 def time_variability(obs: list[dict]) -> dict:
     s = np.array([o["sigma_t"] for o in obs if o["sigma_t"] is not None and o["n"] >= 10])
     if s.size == 0:
@@ -753,6 +824,35 @@ def strip_arrays(obj):
     if isinstance(obj, float) and not math.isfinite(obj):
         return None
     return obj
+
+
+def fmt_delta(cv: dict) -> str:
+    delta = cv.get("delta_log_score")
+    se = cv.get("delta_log_score_se")
+    if delta is None:
+        return "—"
+    return f"{delta:+.3f}" if se is None else f"{delta:+.3f} ± {se:.3f}"
+
+
+def render_hosts(reg: dict) -> list[str]:
+    if not reg.get("corescope_hosts"):
+        return []
+    lines = [
+        "CoreScope held-out scores by witness host. A shared link appears under each host that witnessed it.",
+        "",
+        "| Host | Config | Block | Scored links | Paired links | Log score | Δ log score (±SE) |",
+        "|---|---|---|---:|---:|---:|---:|",
+    ]
+    for source, configs in reg["corescope_hosts"].items():
+        for config, blocks in configs.items():
+            for block, score in blocks.items():
+                mean = score["log_score"]
+                mean_text = "—" if mean is None else f"{mean:.3f}"
+                lines.append(
+                    f"| {source.removeprefix('corescope:')} | `{config}` | {block} | "
+                    f"{score['n_scored']} | {score['n_paired']} | {mean_text} | {fmt_delta(score)} |"
+                )
+    return lines + [""]
 
 
 def render_markdown(res: dict) -> str:
@@ -798,11 +898,7 @@ def render_markdown(res: dict) -> str:
                         + " | "
                         + (f"{cv['log_score']:.3f}" if cv.get("log_score") is not None else "—")
                         + " | "
-                        + (
-                            f"{cv['delta_log_score']:+.3f} ± {cv['delta_log_score_se']:.3f}"
-                            if cv.get("delta_log_score") is not None
-                            else "—"
-                        )
+                        + fmt_delta(cv)
                         + " | "
                         + (f"{r['cv_scaled'][b]['log_score']:.3f}" if r["cv_scaled"][b].get("log_score") is not None else "—")
                         + " | "
@@ -812,6 +908,7 @@ def render_markdown(res: dict) -> str:
                 )
         lines += [r for _, r in sorted(rows)]
         lines.append("")
+        lines.extend(render_hosts(reg))
         ref = reg["reference_config"]
         for name in ("distance_km", "v_max"):
             lines.append(f"### Residuals by {name} (`{ref}`, in-sample with node offsets / CV)")
@@ -862,6 +959,7 @@ def render_markdown(res: dict) -> str:
                     f"{fmtv(cv.get('rmse'))} | {score_text} | {auc_text} |"
                 )
             lines.append("")
+            lines.extend(render_hosts(reg))
     return "\n".join(lines)
 
 

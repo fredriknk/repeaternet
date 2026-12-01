@@ -396,8 +396,11 @@ fn corescope_attributes_only_flood_routes_and_flags_suspect_links() {
     };
     assert!(!flags(60.01).contains(&"short_relay_prefix".to_string()));
     assert!(!flags(60.01).contains(&"implausible_signal".to_string()));
+    assert!(!flags(60.01).contains(&"over_100km".to_string()));
     assert!(flags(60.04).contains(&"short_relay_prefix".to_string()));
     assert!(flags(62.00).contains(&"implausible_signal".to_string()));
+    assert!(flags(62.00).contains(&"over_100km".to_string()));
+    assert!(!flags(62.00).contains(&"over_300km".to_string()));
 }
 
 #[test]
@@ -408,10 +411,8 @@ fn corescope_extracts_flood_trace_and_observer_report_evidence() {
     fs::create_dir(&snapshots).unwrap();
     fs::write(work.path().join("salt.txt"), "salt").unwrap();
     let host = "https://meshview.example.test";
-    let db = core_snapshot(
-        &snapshots.join("corescope-capture-meshview.example.test.sqlite3"),
-        host,
-    );
+    let primary = snapshots.join("corescope-capture-meshview.example.test.sqlite3");
+    let db = core_snapshot(&primary, host);
     db.execute_batch(
         r#"
         INSERT INTO nodes_snapshot VALUES
@@ -508,6 +509,22 @@ fn corescope_extracts_flood_trace_and_observer_report_evidence() {
         .unwrap();
     }
     drop(db);
+    let secondary = snapshots.join("corescope-capture-other.sqlite3");
+    fs::copy(&primary, &secondary).unwrap();
+    let db = Connection::open(secondary).unwrap();
+    db.execute(
+        "UPDATE capture_instance SET base_url = 'https://other.example.test'",
+        [],
+    )
+    .unwrap();
+    // The same TRACE packet has a repeated directed pair at a different hop index.
+    db.execute_batch(
+        r#"INSERT INTO trace_hops VALUES
+            ('test', 5, 't5', 'BB', '1970-01-01T00:00:14Z', 2,
+             '["1111","2233","1111","2233"]', '[90,-5,-4,-3]');"#,
+    )
+    .unwrap();
+    drop(db);
     run(&snapshots, &dataset).unwrap();
     let links: Vec<LinkRecord> = lines(&dataset.join("links.jsonl"));
     let id = |raw| node_id("salt", "corescope", raw);
@@ -521,6 +538,10 @@ fn corescope_extracts_flood_trace_and_observer_report_evidence() {
     assert_eq!(links.iter().filter(|l| l.evidence == relay).count(), 3);
     let origin = find(relay, "AA", "11112222");
     let middle = find(relay, "11112222", "22334455");
+    let hosts = [
+        "corescope:meshview.example.test",
+        "corescope:other.example.test",
+    ];
     for link in [origin, middle] {
         assert_eq!(link.n, 1);
         assert!(link.snr_db.is_none() && link.rssi_dbm.is_none() && link.signal_dbm.is_none());
@@ -528,6 +549,7 @@ fn corescope_extracts_flood_trace_and_observer_report_evidence() {
         assert_eq!(link.detection.as_ref().unwrap().opportunities, 0);
         assert_eq!(link.radio.field_basis["sf"], "instance_observer_radio_mode");
         assert_eq!(link.region, Region::Norway);
+        assert_eq!(link.witness_sources, hosts);
     }
     let distant = find(relay, "22334455", "44445555");
     assert!(
@@ -537,10 +559,14 @@ fn corescope_extracts_flood_trace_and_observer_report_evidence() {
             .any(|flag| flag == "implausible_distance")
     );
     assert_eq!(distant.radio.field_basis["sf"], "observer_snapshot");
-    find(Evidence::CorescopeLastHop, "44445555", "BB");
+    let reception = find(Evidence::CorescopeLastHop, "44445555", "BB");
+    assert_eq!(reception.n, 1);
+    assert_eq!(reception.witness_sources, hosts);
     let trace = find(Evidence::CorescopeTraceHop, "11112222", "22334455");
-    assert_eq!(trace.snr_db.as_ref().unwrap().median, -6.5);
-    assert_eq!(trace.n, 2); // Only one 11 -> 22 candidate pair was in range.
+    assert_eq!(trace.snr_db.as_ref().unwrap().median, -5.5);
+    assert_eq!(trace.n, 4);
+    assert_eq!(trace.source, "corescope:other.example.test");
+    assert_eq!(trace.witness_sources, hosts);
     let trace_into_observer = find(Evidence::CorescopeTraceHop, "22334455", "BB");
     assert_eq!(trace_into_observer.snr_db.as_ref().unwrap().median, 4.0);
     assert_eq!(trace_into_observer.receiver_noise_floor_dbm, Some(-113.0));
@@ -550,6 +576,7 @@ fn corescope_extracts_flood_trace_and_observer_report_evidence() {
     assert_eq!(report.first_ms, Some(11_000));
     assert_eq!(report.last_ms, Some(14_000));
     assert_eq!(report.source, "corescope:meshview.example.test");
+    assert_eq!(report.witness_sources, hosts);
     let summary: Value =
         serde_json::from_slice(&fs::read(dataset.join("summary.json")).unwrap()).unwrap();
     let counts = &summary["sources"][0]["input_counts"];
@@ -564,4 +591,110 @@ fn corescope_extracts_flood_trace_and_observer_report_evidence() {
             .unwrap()
             .contains("11112222")
     );
+}
+
+#[test]
+fn corescope_pools_opportunities_and_accepts_attribution_from_either_host() {
+    let work = tempfile::tempdir().unwrap();
+    let snapshots = work.path().join("snapshots");
+    let dataset = work.path().join("dataset");
+    fs::create_dir(&snapshots).unwrap();
+    fs::write(work.path().join("salt.txt"), "salt").unwrap();
+    for host in ["a.example.test", "b.example.test"] {
+        let url = format!("https://{host}");
+        let db = core_snapshot(
+            &snapshots.join(format!("corescope-capture-{host}.sqlite3")),
+            &url,
+        );
+        db.execute_batch(
+            r#"INSERT INTO nodes_snapshot VALUES
+                (1,'1970-01-01T00:00:01Z','aabb',60.12,10,'{}'),
+                (1,'1970-01-01T00:00:01Z','ccdd',60.13,10,'{}');
+               INSERT INTO observers_snapshot VALUES
+                (1,'1970-01-01T00:00:01Z','fafa',60.14,10,'{}');"#,
+        )
+        .unwrap();
+        let insert = |hash: &str, rx: &str, path: &str, prefixes: &str, sender: Option<&str>| {
+            db.execute(
+                "INSERT INTO observations(endpoint, packet_id, observation_key, packet_hash, observer_id,
+                        first_seen, timestamp, rssi, snr, path_prefixes, resolved_path, direction,
+                        route_type, sender_pubkey)
+                 VALUES (?1, (SELECT count(*) + 1 FROM observations), 'rx', ?2, ?3,
+                        '1970-01-01T00:00:10Z', '1970-01-01T00:00:10Z', -100, 0, ?4, ?5, 'rx', 1, ?6)",
+                params![url, hash, rx, prefixes, path, sender],
+            ).unwrap();
+        };
+        for i in 0..22 {
+            // The same zero-hop observation is uploaded to both hosts.
+            insert(&format!("packet-{i}"), "BB", "[]", "[]", Some("aabb"));
+        }
+        for rx in ["CC", "EE"] {
+            insert("activity", rx, "[null]", r#"["ccdd"]"#, None);
+        }
+        if host.starts_with('a') {
+            // Host A captures a repeat that host B does not record.
+            insert("packet-0", "BB", "[]", "[]", Some("aabb"));
+            // Only host A hears this pair. Host B has 22 apparent misses.
+            insert("packet-0", "CC", "[]", "[]", Some("aabb"));
+            // Confirm a different pair via a flood hop, with no direct RX row.
+            insert(
+                "flood",
+                "BB",
+                r#"["aabb","ccdd"]"#,
+                r#"["aabb","ccdd"]"#,
+                None,
+            );
+        } else {
+            db.execute_batch(
+                r#"UPDATE nodes_snapshot SET lat = 60.032 WHERE pubkey = 'AB';
+                   CREATE TABLE trace_hops (
+                     endpoint TEXT, packet_id INTEGER, packet_hash TEXT, timestamp TEXT,
+                     hash_size INTEGER, path_hashes TEXT, snr_values TEXT);
+                   INSERT INTO trace_hops VALUES
+                    ('test',1,'trace','1970-01-01T00:00:10Z',2,'["aabb","fafa"]','[0,-4]');"#,
+            )
+            .unwrap();
+        }
+        // The flood receiver is an active observer on both hosts.
+        insert("activity", "ccdd", "[null]", r#"["aabb"]"#, None);
+        insert("activity", "fafa", "[null]", r#"["aabb"]"#, None);
+        // Distinct packets seen at inconsistent transmitter positions stay
+        // available as separate records for profile selection.
+        insert(host, "DD", r#"["AB"]"#, r#"["ab"]"#, None);
+    }
+    run(&snapshots, &dataset).unwrap();
+    let links: Vec<LinkRecord> = lines(&dataset.join("links.jsonl"));
+    let id = |key| node_id("salt", "corescope", key);
+    let find = |evidence, tx, rx| {
+        links
+            .iter()
+            .find(|l| l.evidence == evidence && l.tx.node == id(tx) && l.rx.node == id(rx))
+    };
+    let zero = find(Evidence::CorescopeZeroHop, "aabb", "BB").unwrap();
+    assert_eq!(zero.n, 23);
+    assert_eq!(zero.detection.as_ref().unwrap().heard, 22);
+    assert_eq!(zero.detection.as_ref().unwrap().opportunities, 22);
+    let heard = find(Evidence::CorescopeZeroHop, "aabb", "CC").unwrap();
+    assert_eq!(heard.detection.as_ref().unwrap().heard, 1);
+    assert_eq!(heard.detection.as_ref().unwrap().opportunities, 22);
+    for rx in ["CC", "ccdd", "fafa"] {
+        assert!(find(Evidence::CorescopeNonDetection, "aabb", rx).is_none());
+    }
+    let silence = find(Evidence::CorescopeNonDetection, "aabb", "EE").unwrap();
+    assert_eq!(silence.detection.as_ref().unwrap().opportunities, 22);
+    assert_eq!(
+        silence.witness_sources,
+        ["corescope:a.example.test", "corescope:b.example.test"]
+    );
+    assert!(find(Evidence::CorescopeTraceHop, "aabb", "fafa").is_some());
+    let conflicting: Vec<_> = links
+        .iter()
+        .filter(|l| {
+            l.evidence == Evidence::CorescopeLastHop
+                && l.tx.node == id("AB")
+                && l.rx.node == id("DD")
+        })
+        .collect();
+    assert_eq!(conflicting.len(), 2);
+    assert_eq!(conflicting.iter().map(|l| l.n).sum::<u32>(), 2);
 }

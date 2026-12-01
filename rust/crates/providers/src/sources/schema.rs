@@ -91,6 +91,7 @@ pub enum TerrainKind {
     Wcs,
     Cog,
     CogTiles,
+    Local,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -131,6 +132,22 @@ pub enum ProductDefinition {
     Wcs(Wcs),
     Cog(Cog),
     CogTiles(CogTiles),
+    Local(Local),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Local {
+    pub directory: String,
+}
+
+pub(super) fn valid_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -380,14 +397,8 @@ impl Validator {
         name: &str,
         attribution: &str,
     ) {
-        let valid_id = !id.is_empty()
-            && id.len() <= 48
-            && !id.starts_with('-')
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         self.check(
-            valid_id,
+            valid_segment(id),
             format!("{path}.id"),
             "use 1–48 lowercase letters, digits or hyphens, starting with a letter or digit",
         );
@@ -776,6 +787,9 @@ pub(super) fn validate(
                         "cog_tiles" => {
                             v.parsed::<CogTiles>(definition, &path);
                         }
+                        "local" => {
+                            v.parsed::<Local>(definition, &path);
+                        }
                         _ => {}
                     }
                 }
@@ -795,9 +809,9 @@ pub(super) fn validate(
             &provider.attribution,
         );
         v.check(
-            provider.id != "auto",
+            !matches!(provider.id.as_str(), "auto" | "none"),
             format!("{path}.id"),
-            "auto is reserved for automatic source selection",
+            "auto and none are reserved for terrain source selection",
         );
         v.coverage(&format!("{path}.coverage"), &provider.coverage);
         v.region(&path, provider.region.as_deref());
@@ -834,6 +848,11 @@ pub(super) fn validate(
             format!("{path}.homepage"),
             "use an HTTPS URL",
         );
+        v.check(
+            provider.kind != TerrainKind::Local || provider.headers.is_empty(),
+            format!("{path}.headers"),
+            "local files do not use HTTP headers",
+        );
         for (key, value) in &provider.headers {
             let reserved = [
                 "range",
@@ -859,6 +878,11 @@ pub(super) fn validate(
         for product in [Product::Dtm, Product::Dom] {
             let path = format!("{path}.products.{}", product.name());
             match provider.products.get(product) {
+                Some(ProductDefinition::Local(local)) => v.check(
+                    valid_segment(&local.directory),
+                    format!("{path}.directory"),
+                    "use a directory name of 1–48 lowercase letters, digits or hyphens, starting with a letter or digit",
+                ),
                 Some(ProductDefinition::Wcs(wcs)) => v.wcs(&path, wcs),
                 Some(ProductDefinition::Cog(cog)) => {
                     v.template(&format!("{path}.url"), &cog.url, &[])

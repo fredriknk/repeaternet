@@ -7,15 +7,43 @@ use repeaternet_optimizer::{
 use repeaternet_rf_core::{
     AntennaPattern, AntennaSettings, DiffractionModel, LoRaSettings, ObstacleSurface, RfSettings,
     SiteKind, SiteRadioOverrides, TerminalClutter, ValidationMode,
-    calibration::CERTIFICATION_MAX_STEP_M,
+    calibration::{
+        CERTIFICATION_MAX_STEP_M, GroundModel, ModelUse, calibrated_diffraction_model,
+        calibrated_model_correction_db,
+    },
 };
 use repeaternet_terrain::{LonLat, Point, Transformer};
 use serde_json::{Value, json};
 
 use crate::{
     api::{ApiError, ApiResult},
+    catalog::TerrainProvenance,
     mesh_paint::MeshPaint,
 };
+
+/// Terrain under a prediction and what it is for. Resolves the plan's
+/// automatic engine and correction from the calibration.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModelContext {
+    pub ground: GroundModel,
+    pub usage: ModelUse,
+}
+
+impl ModelContext {
+    pub fn route(ground: GroundModel) -> Self {
+        Self {
+            ground,
+            usage: ModelUse::RouteCertification,
+        }
+    }
+
+    pub fn coverage(ground: GroundModel) -> Self {
+        Self {
+            ground,
+            usage: ModelUse::Coverage,
+        }
+    }
+}
 
 pub struct Location {
     pub id: String,
@@ -38,6 +66,62 @@ pub struct RouteInputs {
     pub rf: RfSettings,
     pub rf_payload: Value,
     pub candidates: CandidateSettings,
+    /// Engine, correction and data sources the route is certified with.
+    pub propagation: Value,
+}
+
+impl RouteInputs {
+    /// Resolve automatic settings for the route terrain, once it is known.
+    pub(crate) fn resolve_terrain(&mut self, terrain: &TerrainProvenance) -> ApiResult<()> {
+        self.rf = rf(&self.rf_payload, ModelContext::route(terrain.ground))?;
+        self.propagation = propagation(&self.rf_payload, &self.rf, terrain, &self.plan)?;
+        Ok(())
+    }
+}
+
+/// What a result was calculated with, for Analysis and exports.
+pub(crate) fn propagation(
+    payload: &Value,
+    rf: &RfSettings,
+    terrain: &TerrainProvenance,
+    plan: &Value,
+) -> ApiResult<Value> {
+    let clutter = |antenna: &AntennaSettings| antenna.terminal_clutter;
+    let router_overrides = router_clutter_overrides(plan)?;
+    let clutter_used = [&rf.endpoint_a, &rf.endpoint_b, &rf.router]
+        .into_iter()
+        .map(clutter)
+        .chain(router_overrides.values().copied())
+        .any(|model| model == TerminalClutter::P2108Dom);
+    let clutter_sources = if clutter_used && terrain.has_dom {
+        terrain.clutter_sources()
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "diffraction_model": rf.diffraction_model,
+        "diffraction_model_setting": payload["diffraction_model"],
+        "coverage_diffraction_model": if payload["diffraction_model"] == "auto" {
+            calibrated_diffraction_model(terrain.ground, ModelUse::Coverage)
+        } else if rf.diffraction_model == DiffractionModel::Deygout3 {
+            DiffractionModel::DeltaBullington
+        } else {
+            rf.diffraction_model
+        },
+        "ground_model": terrain.ground,
+        "ground_sources": terrain.ground_sources(),
+        "model_correction_db": rf.model_correction_db,
+        "model_correction_automatic": payload["model_correction_db"].is_null(),
+        "terminal_clutter": {
+            "endpoint_a": rf.endpoint_a.terminal_clutter,
+            "endpoint_b": rf.endpoint_b.terminal_clutter,
+            "router": rf.router.terminal_clutter,
+            "router_overrides": router_overrides.len(),
+        },
+        "terminal_clutter_applied": clutter_used && terrain.has_dom,
+        "clutter_sources": clutter_sources,
+        "calibration": "2026-11-30",
+    }))
 }
 
 pub fn project_exclusions(plan: &Value, transform: &Transformer) -> ApiResult<Vec<Vec<Point>>> {
@@ -96,7 +180,9 @@ fn merge(default: &mut Value, overrides: &Value) -> ApiResult<()> {
             ));
         }
         let valid = match key.as_str() {
-            "maximum_link_distance_m" => value.is_null() || number(value).is_some(),
+            "maximum_link_distance_m" | "model_correction_db" => {
+                value.is_null() || number(value).is_some()
+            }
             "snr_thresholds_db" => value.as_object().is_some_and(|fields| {
                 fields
                     .iter()
@@ -179,12 +265,13 @@ pub(crate) fn router_clutter_overrides(plan: &Value) -> ApiResult<BTreeMap<&str,
     Ok(overrides)
 }
 
-pub(crate) fn rf(value: &Value) -> ApiResult<RfSettings> {
+pub(crate) fn rf(value: &Value, context: ModelContext) -> ApiResult<RfSettings> {
     let n = |key: &str| value[key].as_f64().unwrap();
     let validation_mode = choice!(value, "validation_mode", {
         "rf_propagation" => ValidationMode::Propagation, "strict_los" => ValidationMode::StrictLos,
     });
     let diffraction_model = choice!(value, "diffraction_model", {
+        "auto" => calibrated_diffraction_model(context.ground, context.usage),
         "bullington" => DiffractionModel::Bullington,
         "delta_bullington" => DiffractionModel::DeltaBullington,
         "deygout3" => DiffractionModel::Deygout3,
@@ -192,9 +279,14 @@ pub(crate) fn rf(value: &Value) -> ApiResult<RfSettings> {
     let obstacle_surface = choice!(value, "obstacle_surface", {
         "ground" => ObstacleSurface::Ground, "surface" => ObstacleSurface::Surface,
     });
-    let model_correction_db = number(&value["model_correction_db"])
-        .filter(|db| (0.0..=20.0).contains(db))
-        .ok_or_else(|| ApiError::invalid("model_correction_db must be between 0 and 20 dB"))?;
+    let model_correction_db = match &value["model_correction_db"] {
+        Value::Null => calibrated_model_correction_db(context.ground),
+        db => number(db)
+            .filter(|db| (0.0..=20.0).contains(db))
+            .ok_or_else(|| {
+                ApiError::invalid("model_correction_db must be automatic or between 0 and 20 dB")
+            })?,
+    };
     for key in ["frequency_mhz", "k_factor"] {
         if n(key) <= 0.0 {
             return Err(ApiError::invalid(format!("{key} must be positive")));
@@ -714,7 +806,8 @@ pub fn parse_for_placement(plan: Value, defaults: &Value) -> ApiResult<RouteInpu
 fn parse_with_scope(mut plan: Value, defaults: &Value, placement: bool) -> ApiResult<RouteInputs> {
     validate_plan_mode(&mut plan)?;
     let rf_payload = merged(defaults, &plan, "rf")?;
-    let rf = rf(&rf_payload)?;
+    // Provisional until the route terrain is opened; see RouteInputs::resolve_terrain.
+    let rf = rf(&rf_payload, ModelContext::route(GroundModel::default()))?;
     let candidate_values = merged(defaults, &plan, "candidates")?;
     let mut requested = candidates(&candidate_values)?;
     if crate::mesh_paint::uses_paint(&plan) {
@@ -784,12 +877,14 @@ fn parse_with_scope(mut plan: Value, defaults: &Value, placement: bool) -> ApiRe
         rf,
         rf_payload,
         candidates,
+        propagation: Value::Null,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use repeaternet_rf_core::calibration;
 
     #[test]
     fn mesh_validates_a_draft_and_uses_each_named_clients_height() {
@@ -813,6 +908,65 @@ mod tests {
         plan["clients"].as_array_mut().unwrap().truncate(1);
         assert!(validate_plan_mode(&mut plan).is_ok());
         assert!(parse(plan, &defaults).is_err());
+    }
+
+    #[test]
+    fn automatic_engine_and_correction_resolve_from_terrain() {
+        let defaults = crate::catalog::dashboard_defaults();
+        let rf_defaults = &defaults["rf"];
+        let bare = rf(rf_defaults, ModelContext::route(GroundModel::BareEarth)).unwrap();
+        assert_eq!(bare.diffraction_model, DiffractionModel::Deygout3);
+        assert_eq!(bare.model_correction_db, calibration::MODEL_CORRECTION_DB);
+        let surface = rf(rf_defaults, ModelContext::route(GroundModel::SurfaceModel)).unwrap();
+        assert_eq!(surface.diffraction_model, DiffractionModel::DeltaBullington);
+        assert_eq!(
+            surface.model_correction_db,
+            calibration::MODEL_CORRECTION_SURFACE_MODEL_DB
+        );
+        let coverage = rf(rf_defaults, ModelContext::coverage(GroundModel::BareEarth)).unwrap();
+        assert_eq!(
+            coverage.diffraction_model,
+            DiffractionModel::DeltaBullington
+        );
+
+        // Explicit choices override the calibration.
+        let plan = json!({"rf": {"diffraction_model": "bullington", "obstacle_surface": "ground",
+                                  "model_correction_db": 1.5}});
+        let fixed = merged(&defaults, &plan, "rf").unwrap();
+        let fixed = rf(&fixed, ModelContext::route(GroundModel::SurfaceModel)).unwrap();
+        assert_eq!(fixed.diffraction_model, DiffractionModel::Bullington);
+        assert_eq!(fixed.model_correction_db, 1.5);
+        // Null restores the calibrated correction; strings are rejected.
+        let plan = json!({"rf": {"model_correction_db": null}});
+        assert!(merged(&defaults, &plan, "rf").is_ok());
+        let plan = json!({"rf": {"model_correction_db": "3"}});
+        assert!(merged(&defaults, &plan, "rf").is_err());
+
+        let mut inputs = parse(
+            json!({"a": [59.9139, 10.7522], "b": [59.95, 10.85]}),
+            &defaults,
+        )
+        .unwrap();
+        let terrain = TerrainProvenance {
+            ground: GroundModel::SurfaceModel,
+            dtm_sources: vec!["Copernicus GLO-30".into()],
+            dom_sources: vec!["My surface model".into()],
+            has_dom: true,
+            ..Default::default()
+        };
+        inputs.resolve_terrain(&terrain).unwrap();
+        assert_eq!(
+            inputs.rf.diffraction_model,
+            DiffractionModel::DeltaBullington
+        );
+        let summary = &inputs.propagation;
+        assert_eq!(summary["diffraction_model_setting"], "auto");
+        assert_eq!(summary["ground_model"], "surface_model");
+        assert_eq!(summary["ground_sources"], json!(["Copernicus GLO-30"]));
+        assert_eq!(summary["clutter_sources"], json!(["My surface model"]));
+        assert_eq!(summary["terminal_clutter_applied"], true);
+        assert_eq!(summary["coverage_diffraction_model"], "delta_bullington");
+        assert_eq!(summary["model_correction_automatic"], true);
     }
 
     #[test]

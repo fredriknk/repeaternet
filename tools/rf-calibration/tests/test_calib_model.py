@@ -96,37 +96,98 @@ class CensoredMixedModel(unittest.TestCase):
                     unheard = evidence == "corescope_non_detection"
                     loss = 116.0 + i % 9 + (30 if unheard else 0)
                     links.append(dict(
-                        source="corescope:fixture.test", link_id=link_id, evidence=evidence, region="norway",
+                        source="corescope:fixture.test", link_id=link_id, evidence=evidence, region="world",
+                        witness_sources=["corescope:fixture.test", "corescope:overlap.test"] if i % 2 == 0 else [],
                         tx={"node": f"a{link_id}", "lat": 58 + i / 8, "lon": 10.0},
                         rx={"node": f"b{link_id}", "lat": 58 + i / 8, "lon": 10.03},
                         radio={"sf": 8}, n=0 if unheard else 5, distance_m=2000,
+                        flags=["over_100km"] if i == 0 and evidence == calibrate.RELAY else [],
                         signal_dbm={"median": 24 - loss, "p90": 30 - loss} if evidence == "corescope_last_hop" else None,
                         snr_db={"median": 140 - loss} if evidence in calibrate.CORE_SNR_BLOCKS else None,
                         detection={"heard": 0, "opportunities": 50} if unheard else None,
                     ))
-                    predictions.append(dict(
-                        link_id=link_id, path_id=link_id, engine="fixture", surface="dtm", clutter="none",
-                        step_m=10, k_factor=1, tx_height_m=2, rx_height_m=2,
-                        total_db=loss, fspl_db=loss - 3, excess_db=3, v_max=0.0,
-                    ))
+                    for engine, extra in [("rfcore_bullington", 0), ("fixture", i % 4)]:
+                        predictions.append(dict(
+                            link_id=link_id, path_id=link_id, engine=engine, surface="dtm", clutter="none",
+                            step_m=30, k_factor=1, tx_height_m=2, rx_height_m=2,
+                            total_db=loss + extra, fspl_db=loss - 3, excess_db=3 + extra, v_max=0.0,
+                        ))
             for name, records in [("dataset/links.jsonl", links), ("predictions/fixture.jsonl", predictions)]:
                 (work / name).write_text("".join(json.dumps(x) + "\n" for x in records), encoding="utf-8")
-            args = ["--work-dir", str(work), "--configs", "fixture"]
+            args = ["--work-dir", str(work), "--configs", "fixture,rfcore_bullington"]
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(calibrate.main(args), 0)
-                self.assertEqual(calibrate.main(args + ["--evidence", calibrate.RELAY, "--report-name", "relay"]), 0)
+                self.assertEqual(calibrate.main(args + ["--jobs", "2"]), 0)
+                self.assertEqual(calibrate.main(args + ["--jobs", "1", "--report-name", "serial"]), 0)
+                self.assertEqual(calibrate.main(args + [
+                    "--evidence", calibrate.RELAY, "--report-name", "relay", "--exclude-flag", "over_100km",
+                ]), 0)
             default = json.loads((work / "report/results.json").read_text(encoding="utf-8"))
-            self.assertIn("norway", default["regions"])
+            serial = json.loads((work / "serial/results.json").read_text(encoding="utf-8"))
+            for result in (default, serial):
+                result.pop("args", None)
+                result.get("subset", {}).pop("report_name", None)
+            self.assertEqual(default, serial, "parallel config fits must match the serial run")
+            base = "rfcore_bullington|dtm|none|30|1"
+            self.assertEqual(default["regions"]["world"]["baseline_config"], base)
             self.assertEqual(set(default["evidence"]), set(calibrate.NEW_EVIDENCE))
             for evidence, result in default["evidence"].items():
-                cfg = result["regions"]["norway"]["configs"]["fixture|dtm|none|10|1"]
-                cv = next(iter(cfg["cv"].values()))
+                region = result["regions"]["world"]
+                config = "fixture|dtm|none|30|1"
+                block, cv = next(iter(region["configs"][config]["cv"].items()))
                 self.assertEqual(cv["n_scored"], 35)
+                self.assertEqual(cv["n_paired"], 35)
+                overlap = region["corescope_hosts"]["corescope:overlap.test"][config][block]
+                self.assertEqual(overlap["n_scored"], 18)
+                self.assertEqual(overlap["n_paired"], 18)
+                self.assertTrue(np.isfinite(overlap["delta_log_score"]))
+                own = region["corescope_hosts"]["corescope:fixture.test"][config][block]
+                self.assertAlmostEqual(own["delta_log_score"], cv["delta_log_score"])
+                self.assertEqual(region["corescope_hosts"]["corescope:overlap.test"][base][block]["delta_log_score"], 0)
                 if evidence == calibrate.RELAY:
                     self.assertEqual(cv["auc_heard_vs_unheard"], 1.0)
+            report = (work / "report/report.md").read_text(encoding="utf-8")
+            self.assertIn("| overlap.test | `fixture|dtm|none|30|1`", report)
             selected = json.loads((work / "relay/results.json").read_text(encoding="utf-8"))
             self.assertEqual(selected["regions"], {})
             self.assertEqual(set(selected["evidence"]), {calibrate.RELAY})
+            self.assertEqual(selected["evidence"][calibrate.RELAY]["regions"]["world"]["n_common"], 34)
+
+    def test_pair_selection_requires_quality_and_predictions_and_uses_source_metadata(self):
+        source_a, source_b = "corescope:a.test", "corescope:b.test"
+
+        def record(link_id, source, evidence, n, **kwargs):
+            return dict(
+                link_id=link_id, source=source, evidence=evidence, n=n,
+                tx={"node": "tx", "lat": 60, "lon": 10},
+                rx={"node": "rx", "lat": 60.1, "lon": 10},
+                region="norway", distance_m=11000, radio={"sf": 8},
+                signal_dbm={"median": -100, "p90": -99},
+                snr_db={"median": 1},
+                **kwargs,
+            )
+
+        legacy = "corescope_last_hop"
+        links = [
+            record("unprofiled", source_a, legacy, 99, noise_dbm={"median": -105}),
+            record("ineligible", source_a, legacy, 98, flags=["over_300km"]),
+            record("usable", source_b, legacy, 1),
+        ]
+        for evidence in calibrate.NEW_EVIDENCE:
+            links.extend([
+                record(f"{evidence}-a", source_a, evidence, 2),
+                record(f"{evidence}-b", source_b, evidence, 3),
+            ])
+        nodes = {
+            (source_a, "rx"): {"noise_floor_dbm": -101},
+            (source_b, "rx"): {"noise_floor_dbm": -119},
+        }
+        obs, drops = calibrate.build_observations(links, nodes)
+        predicted = {link["link_id"] for link in links} - {"unprofiled"}
+        selected = calibrate.select_observations(obs, predicted)
+        self.assertEqual(drops, {"over_300km": 1})
+        self.assertEqual({o["link_id"] for o in selected}, {"usable", *(f"{e}-b" for e in calibrate.NEW_EVIDENCE)})
+        self.assertTrue(all(o["floor"] == -129 for o in selected))
+        self.assertEqual(next(o["floor"] for o in obs if o["link_id"] == "unprofiled"), -115)
 
     def test_recovers_constant_and_variances_under_censoring(self):
         d, u, w = simulate()

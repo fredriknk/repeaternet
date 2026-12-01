@@ -249,8 +249,9 @@ struct Prepared {
     inputs: RouteInputs,
 }
 
-fn preflight(context: &TerrainContext, inputs: RouteInputs) -> ApiResult<Prepared> {
+fn preflight(context: &TerrainContext, mut inputs: RouteInputs) -> ApiResult<Prepared> {
     let terrain = context.open()?;
+    inputs.resolve_terrain(&context.provenance())?;
     let (transform, mut sites) = project_sites(&terrain, &inputs.locations)?;
     let points: Vec<_> = sites.iter().map(|site| site.rf.position).collect();
     if !inputs.mesh && points[0] == points[1] {
@@ -731,7 +732,13 @@ fn compute(app: AppState, key: &str, job: Arc<Job>, prepared: Prepared) -> ApiRe
         #[cfg(test)]
         app.scheduler.pause_after_snapshot();
     };
-    let cache_version = cache_version(&job.context.fingerprint, &inputs.rf_payload, &inputs.plan)?;
+    // Automatic settings resolve from the terrain, so key the cache on the result too.
+    let rf_key = json!([
+        &inputs.rf_payload,
+        inputs.rf.diffraction_model,
+        inputs.rf.model_correction_db
+    ]);
+    let cache_version = cache_version(&job.context.fingerprint, &rf_key, &inputs.plan)?;
     let optimizer = RouteOptimizer::new(&terrain, &inputs.rf, &inputs.candidates).with_cache(
         &app.cache,
         &job.context.project_id,

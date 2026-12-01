@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Schema version written into every record. Bump on incompatible changes.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Where a measurement came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -109,8 +109,11 @@ pub struct LinkRecord {
     pub schema: u32,
     /// Stable id: `<source>:<tx node>><rx node>:<evidence>`.
     pub link_id: String,
-    /// `corescope:<host>` or `meshtastic:<host>`.
+    /// Capture source that supplies the reference endpoints and metadata.
     pub source: String,
+    /// CoreScope sources that witnessed retained events or eligible silence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_sources: Vec<String>,
     pub evidence: Evidence,
     pub region: Region,
     pub tx: Endpoint,

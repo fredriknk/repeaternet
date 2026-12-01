@@ -61,7 +61,10 @@ pub async fn evaluate(
             }
             let context = TerrainContext::capture(app, key, session, include_supplemental)?;
             let plan = active_project(&app.store, key, session)?.plan;
-            let rf = route_inputs::rf(&route_inputs::merged(&app.defaults, &plan, "rf")?)?;
+            let rf = route_inputs::rf(
+                &route_inputs::merged(&app.defaults, &plan, "rf")?,
+                context.route_model(),
+            )?;
             let overrides = route_inputs::router_clutter_overrides(&plan)?;
             for site in [&mut source, &mut target] {
                 site.terminal_clutter = overrides

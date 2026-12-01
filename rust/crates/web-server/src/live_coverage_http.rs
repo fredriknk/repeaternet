@@ -185,7 +185,10 @@ pub async fn evaluate(
                 return Err(ApiError::conflict(NO_TERRAIN));
             }
             let plan = active_project(&app.store, key, session)?.plan;
-            let rf = route_inputs::rf(&route_inputs::merged(&app.defaults, &plan, "rf")?)?;
+            let rf = route_inputs::rf(
+                &route_inputs::merged(&app.defaults, &plan, "rf")?,
+                context.coverage_model(),
+            )?;
             Ok((context, rf))
         })
         .await?;
@@ -261,7 +264,10 @@ pub async fn evaluate(
         .run(app, move |app, key, session| {
             let current = TerrainContext::capture(app, key, session, true)?;
             let plan = active_project(&app.store, key, session)?.plan;
-            let rf = route_inputs::rf(&route_inputs::merged(&app.defaults, &plan, "rf")?)?;
+            let rf = route_inputs::rf(
+                &route_inputs::merged(&app.defaults, &plan, "rf")?,
+                current.coverage_model(),
+            )?;
             if context.project_id != session.project_id
                 || context.directory != current.directory
                 || context.fingerprint != current.fingerprint

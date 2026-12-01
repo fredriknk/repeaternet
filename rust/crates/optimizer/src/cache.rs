@@ -218,6 +218,7 @@ mod tests {
     #[test]
     fn terminal_clutter_model_and_height_change_the_link_key() {
         let mut source = Site::new("source", 0.0, 0.0);
+        source.terminal_clutter = TerminalClutter::None;
         let target = Site::new("target", 1000.0, 0.0);
         let key = |site: &Site| CacheKey::new("project", "revision", site, &target, 1.0);
         let baseline = key(&source);

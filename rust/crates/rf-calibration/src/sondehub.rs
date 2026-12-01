@@ -222,6 +222,7 @@ fn choice(region: &str) -> SourceChoice {
         }
         .into(),
         fallback: false,
+        dom_source: "none".into(),
     }
 }
 
@@ -254,7 +255,6 @@ fn plan(
             auto_resolution: false,
             ..PlanOptions::default()
         },
-        false,
         choice(region),
     )?)
 }

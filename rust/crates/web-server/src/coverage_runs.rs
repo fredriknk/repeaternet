@@ -203,7 +203,7 @@ pub async fn start(
         let settings = request.settings;
         let (terrain, terrain_revision) = coverage_http::open_coverage_terrain(&context)?;
         let transform = Transformer::new(terrain.crs()).map_err(terrain_invalid)?;
-        let rf = route_inputs::rf(&route["rf_settings"])?;
+        let rf = route_inputs::rf(&route["rf_settings"], context.coverage_model())?;
         let sources = select_sources(&sites, &sites, &settings).map_err(terrain_invalid)?;
         let mut sources = apply_height_overrides(&sources, &overrides).map_err(terrain_invalid)?;
         for source in &mut sources {

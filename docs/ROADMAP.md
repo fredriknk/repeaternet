@@ -105,13 +105,23 @@ releases are published from version tags (v0.1.0 onward) and the workflow packag
 2. **Terrain fidelity:** sub-cell narrow-ridge tests and conservative/adaptive
    final-profile sampling. Current final spacing does not guarantee every
    obstacle was sampled.
-3. **RF reference validation:** a first calibration against measured MeshCore
-   links is wired into rf-core (delta-Bullington over DTM by default, optional
-   Deygout and P.2108 terminal clutter, 3 dB model correction; see
-   [RF calibration](RF_CALIBRATION.md#wired-into-rf-core)). Next steps: rerun it
-   on several weeks of captures and revise `rf-core/src/calibration.rs`, and
-   speed up the O(n) line-of-sight scan in live coverage. Full climate models
-   and richer antenna patterns are future work, not implemented capabilities.
+3. **RF reference validation:** the 2026-11-30 calibration against measured
+   MeshCore links is wired into rf-core. Route certification picks Deygout on
+   bare-earth terrain and delta-Bullington on surface models, with P.2108
+   terminal clutter wherever DOM exists, and coverage stays on
+   delta-Bullington (see
+   [RF calibration](RF_CALIBRATION.md#wired-into-rf-core)). Next steps:
+   - ITM for areas outside Norway.
+   - Decide whether DOM as an obstacle surface with its own large correction
+     should replace DTM plus P.2108; it scored highest in Norway on
+     2026-11-30 but was 22–34 dB pessimistic as configured.
+   - Fill the GLO-30 1° tile-corner gap near 51°N 7°E that dropped 583
+     calibration paths.
+   - Rerun on more weeks of captures with node-clustered intervals, and speed
+     up the O(n) line-of-sight scan in live coverage.
+
+   Full climate models and richer antenna patterns are future work, not
+   implemented capabilities.
 4. **Resource management:** benchmark concurrent memory and cache behavior before
    tuning worker counts or batch sizes. A retention/storage-pressure policy
    remains open; present limits fail explicitly and do not automatically evict.

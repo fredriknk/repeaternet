@@ -178,18 +178,12 @@ async fn state_serves_calibrated_rf_defaults_and_metadata() {
     let root = tempfile::tempdir().unwrap();
     let (app, _) = app(root.path(), "");
     let defaults = state(&app, &cookie(A)).await;
-    assert_eq!(
-        defaults["rf"]["diffraction_model"],
-        json!(c::DEFAULT_DIFFRACTION_MODEL)
-    );
+    assert_eq!(defaults["rf"]["diffraction_model"], "auto");
     assert_eq!(
         defaults["rf"]["obstacle_surface"],
         json!(c::DEFAULT_OBSTACLE_SURFACE)
     );
-    assert_eq!(
-        defaults["rf"]["model_correction_db"],
-        json!(c::MODEL_CORRECTION_DB)
-    );
+    assert!(defaults["rf"]["model_correction_db"].is_null());
     assert_eq!(defaults["rf"]["k_factor"], json!(c::K_FACTOR));
     for role in ["endpoint_a", "endpoint_b", "router"] {
         assert_eq!(
@@ -205,12 +199,24 @@ async fn state_serves_calibrated_rf_defaults_and_metadata() {
         defaults["calibration"],
         json!({
             "model_correction_db": c::MODEL_CORRECTION_DB,
+            "engines": {
+                "bare_earth": {
+                    "route": c::ROUTE_MODEL_BARE_EARTH,
+                    "coverage": c::COVERAGE_MODEL,
+                    "model_correction_db": c::MODEL_CORRECTION_DB,
+                },
+                "surface_model": {
+                    "route": c::ROUTE_MODEL_SURFACE_MODEL,
+                    "coverage": c::COVERAGE_MODEL,
+                    "model_correction_db": c::MODEL_CORRECTION_SURFACE_MODEL_DB,
+                },
+            },
             "new_site_sigma_db": c::NEW_SITE_SIGMA_DB,
             "time_variability_sigma_db": c::TIME_VARIABILITY_SIGMA_DB,
             "certification_max_step_m": c::CERTIFICATION_MAX_STEP_M,
             "coarse_step_allowance_db": c::COARSE_STEP_ALLOWANCE_DB,
             "terminal_clutter_radius_m": c::TERMINAL_CLUTTER_RADIUS_M,
-            "source": "docs/RF_CALIBRATION.md, 2026-11-22",
+            "source": "docs/RF_CALIBRATION.md, 2026-11-30",
         })
     );
 }
@@ -246,10 +252,11 @@ fn calibrated_plan_fields_change_route_and_saved_radio_identities() {
             "/rf/model_correction_db",
             json!(calibration::MODEL_CORRECTION_DB + 1.0),
         ),
-        ("/rf/endpoint_a/terminal_clutter", json!("p2108_dom")),
-        ("/rf/endpoint_b/terminal_clutter", json!("p2108_dom")),
-        ("/rf/router/terminal_clutter", json!("p2108_dom")),
-        ("/manual_routers/0/terminal_clutter", json!("p2108_dom")),
+        ("/rf/diffraction_model", json!("delta_bullington")),
+        ("/rf/endpoint_a/terminal_clutter", json!("none")),
+        ("/rf/endpoint_b/terminal_clutter", json!("none")),
+        ("/rf/router/terminal_clutter", json!("none")),
+        ("/manual_routers/0/terminal_clutter", json!("none")),
         ("/known_routers/0/terminal_clutter", json!("none")),
     ] {
         let mut changed = plan.clone();
@@ -331,9 +338,10 @@ async fn link_evaluation_uses_route_terrain_and_current_radio_settings() {
     assert!(baseline["profile"].is_null());
     assert!(baseline["los_clear"].is_boolean());
     assert!(baseline["minimum_fresnel_clearance_ratio"].is_number());
+    // Link checks certify like routes; uploaded ground counts as bare earth.
     assert_eq!(
         baseline["diffraction_model"],
-        json!(repeaternet_rf_core::calibration::DEFAULT_DIFFRACTION_MODEL)
+        json!(repeaternet_rf_core::calibration::ROUTE_MODEL_BARE_EARTH)
     );
     for direction in ["forward", "reverse"] {
         let budget = &baseline[direction];
@@ -391,6 +399,8 @@ async fn link_profile_uses_the_selected_surface_and_router_clutter_override() {
     let a = geographic(499_900.0, 6_650_000.0);
     let b = geographic(500_100.0, 6_650_000.0);
     plan["manual_routers"][0]["terminal_clutter"] = json!("p2108_dom");
+    // Only the router override decides clutter here; endpoints default to P.2108.
+    plan["rf"]["endpoint_b"] = json!({"terminal_clutter": "none"});
     let request = json!({
         "source": {"id": "M-alternative", "kind": "router", "latitude": a.latitude,
                    "longitude": a.longitude, "antenna_height_m": 3.0},
@@ -2039,19 +2049,33 @@ async fn data_sources_edit_validate_and_redact() {
 async fn rio_cog_estimate_prepare_and_search_with_registry_change_guard() {
     use axum::{response::IntoResponse, routing::get};
     const COG: &[u8] = include_bytes!("../../providers/tests/fixtures/geographic-cog.tif");
-    let (upstream, task) = mock_upstream(Router::new().route(
-        "/rio.tif",
-        get(|headers: HeaderMap| async move {
-            assert_eq!(headers["range"], "bytes=0-262143");
-            let range = format!("bytes 0-{}/{}", COG.len() - 1, COG.len());
-            (
-                StatusCode::PARTIAL_CONTENT,
-                [("content-type", "image/tiff"), ("content-range", &range)],
-                COG,
+    let (upstream, task) = mock_upstream(
+        Router::new()
+            .route(
+                "/rio.tif",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers["range"], "bytes=0-262143");
+                    let range = format!("bytes 0-{}/{}", COG.len() - 1, COG.len());
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [("content-type", "image/tiff"), ("content-range", &range)],
+                        COG,
+                    )
+                        .into_response()
+                }),
             )
-                .into_response()
-        }),
-    ))
+            .route(
+                "/wcs",
+                get(
+                    |axum::extract::Query(query): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        assert_eq!(query.get("coverage").map(String::as_str), Some("surface"));
+                        ([("content-type", "image/tiff")], COG)
+                    },
+                ),
+            ),
+    )
     .await;
     let root = tempfile::tempdir().unwrap();
     let mut definitions = json!({
@@ -2061,6 +2085,14 @@ async fn rio_cog_estimate_prepare_and_search_with_registry_change_guard() {
             "products":{"dtm":{"url":format!("{upstream}/rio.tif")}},
             "coverage":{"type":"bbox","bbox":[-43.4,-23.21,-42.9,-22.7]},
             "resolution_m":20,"attribution":"Synthetic Rio fixture"
+        }, {
+            "id":"rio-surface", "name":"Rio surface model", "kind":"wcs",
+            "products":{"dom":{
+                "endpoint":format!("{upstream}/wcs"), "coverage":"surface",
+                "version":"1.0.0", "format":"GeoTIFF", "native_crs":["EPSG:4326"]
+            }},
+            "coverage":{"type":"bbox","bbox":[-43.4,-23.21,-42.9,-22.7]},
+            "resolution_m":20,"attribution":"Synthetic Rio WCS surface"
         }]
     });
     std::fs::write(root.path().join("providers.json"), definitions.to_string()).unwrap();
@@ -2114,16 +2146,45 @@ async fn rio_cog_estimate_prepare_and_search_with_registry_change_guard() {
         StatusCode::CONFLICT,
     )
     .await;
+    plan["terrain"]["dom_source"] = json!("rio-local");
+    let invalid = call(
+        Method::POST,
+        estimate_url,
+        plan.clone(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(invalid["field"], "terrain.dom_source");
+    plan["terrain"]["dom_source"] = json!("rio-surface");
+    let preview = call(
+        Method::POST,
+        "/api/data-sources/preview",
+        plan.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(preview["dom_source_name"], "Rio surface model");
+    assert_eq!(preview["dom_available"], true);
     let estimate = call(Method::POST, estimate_url, plan.clone(), StatusCode::OK).await;
+    assert_eq!(estimate["dom_source_name"], "Rio surface model");
+    assert_eq!(estimate["dom_uncovered_pixels"], 0);
     plan["registry_fingerprint"] = estimate["registry_fingerprint"].clone();
     call(Method::POST, prepare_url, plan.clone(), StatusCode::OK).await;
     let prepared = terminal(&app, &cookie).await;
     assert_eq!(prepared["job"]["state"], "terrain_ready", "{prepared}");
-    assert_eq!(prepared["job"]["providers_used"], json!(["rio-local"]));
+    assert_eq!(
+        prepared["job"]["providers_used"],
+        json!(["rio-local", "rio-surface"])
+    );
     assert_eq!(
         prepared["terrain_sources"][0]["attribution"],
         "Synthetic Rio fixture"
     );
+    assert_eq!(
+        prepared["terrain_sources"][1]["attribution"],
+        "Synthetic Rio WCS surface"
+    );
+    assert_eq!(prepared["terrain_sources"][1]["product"], "dom");
     let readiness = call(
         Method::POST,
         "/api/terrain/coverage?route_only=true",
@@ -2132,12 +2193,214 @@ async fn rio_cog_estimate_prepare_and_search_with_registry_change_guard() {
     )
     .await;
     assert_eq!(readiness["covered"], true, "{readiness}");
+    assert_eq!(readiness["surface_available"], true);
     plan.as_object_mut().unwrap().remove("registry_fingerprint");
     call(Method::POST, "/api/optimize", plan.clone(), StatusCode::OK).await;
     assert_eq!(terminal(&app, &cookie).await["job"]["state"], "complete");
     plan["terrain"]["source"] = json!("missing");
     call(Method::POST, estimate_url, plan, StatusCode::BAD_REQUEST).await;
     task.abort();
+}
+
+#[tokio::test]
+async fn local_geotiff_files_prepare_pinned_dom_and_invalidate_composed_cache() {
+    use repeaternet_terrain::{Bounds, write_elevation_tiff};
+    const GROUND: &[u8] = include_bytes!("../../providers/tests/fixtures/geographic-cog.tif");
+    let root = tempfile::tempdir().unwrap();
+    let (app, _) = app(root.path(), "");
+    let cookie = cookie(A);
+    let call = |method, url, body, status| api(&app, &cookie, method, url, body, status);
+    let definitions = json!({
+        "version":1,
+        "disabled_builtins":["kartverket-nhm","usgs-3dep-13","copernicus-glo30","copernicus-glo90"],
+        "terrain":[{
+            "id":"rio-local", "name":"Local Rio terrain", "kind":"local",
+            "products":{"dtm":{"directory":"rio-ground"},"dom":{"directory":"rio-surface"}},
+            "coverage":{"type":"global"},"resolution_m":20,"attribution":"Local Rio files"
+        }, {
+            "id":"other-dom", "name":"Other surface model", "kind":"local",
+            "products":{"dom":{"directory":"rio-ground"}},
+            "coverage":{"type":"global"},"resolution_m":10,"attribution":"Other surface files"
+        }]
+    });
+    let mut invalid = definitions.clone();
+    invalid["terrain"][0]["products"]["dom"]["directory"] = json!("../rio-surface");
+    let invalid = call(
+        Method::POST,
+        "/api/data-sources/validate",
+        invalid,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        invalid["issues"][0]["path"],
+        "terrain[0].products.dom.directory"
+    );
+    call(
+        Method::PUT,
+        "/api/data-sources",
+        definitions,
+        StatusCode::OK,
+    )
+    .await;
+    let endpoint = "/api/data-sources/rio-local/files?product=dom";
+    let ground = "/api/data-sources/rio-local/files?product=dtm";
+    let upload_file = |url, data, name| {
+        request(
+            &app,
+            Some(&cookie),
+            Method::POST,
+            url,
+            "multipart/form-data; boundary=rr-terrain-test",
+            Body::from(multipart(data, name)),
+        )
+    };
+    assert_eq!(
+        upload_file(ground, GROUND, "ground.tif").await.0,
+        StatusCode::OK
+    );
+    let files = call(Method::GET, ground, Value::Null, StatusCode::OK).await;
+    assert_eq!(files["files"][0]["crs"], "EPSG:4326");
+    assert_eq!(files["files"][0]["bytes"], GROUND.len());
+    assert_eq!(files["files"][0]["bounds"].as_array().unwrap().len(), 4);
+
+    let crs = TerrainCrs::from_epsg(32723).unwrap();
+    let point = Transformer::new(crs)
+        .unwrap()
+        .forward(LonLat {
+            latitude: -22.95,
+            longitude: -43.21,
+        })
+        .unwrap();
+    let bounds = Bounds {
+        min_x: point.x - 200.0,
+        min_y: point.y - 200.0,
+        max_x: point.x + 40.0,
+        max_y: point.y + 200.0,
+    };
+    let mut surface = std::io::Cursor::new(Vec::new());
+    write_elevation_tiff(&mut surface, crs, bounds, 12, 20, &[180.0; 240]).unwrap();
+    let surface = surface.into_inner();
+    assert_eq!(
+        upload_file(endpoint, &surface, "../surface.tif").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        upload_file(endpoint, b"bad TIFF", "bad.tif").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        upload_file(endpoint, &surface, "Surface.TIFF").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        upload_file(endpoint, &surface, "Surface.TIFF").await.0,
+        StatusCode::CONFLICT
+    );
+    let files = call(Method::GET, endpoint, Value::Null, StatusCode::OK).await;
+    assert_eq!(files["files"].as_array().unwrap().len(), 1);
+    assert_eq!(files["files"][0]["name"], "Surface.TIFF");
+    assert_eq!(files["files"][0]["crs"], "EPSG:32723");
+    assert_eq!(files["files"][0]["resolution_m"], 20.0);
+
+    let plan = json!({
+        "a": [-22.95,-43.21], "b": [-22.948,-43.208],
+        "terrain":{"source":"rio-local","fallback":true,"dom_source":"rio-local"},
+        "candidates":{"corridor_width_m":100}
+    });
+    let preview = call(
+        Method::POST,
+        "/api/data-sources/preview",
+        plan.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(preview["dom_source_name"], "Local Rio terrain");
+    assert_eq!(preview["sources"].as_array().unwrap().len(), 2);
+    assert!(
+        preview["dom_uncovered_share"]
+            .as_f64()
+            .is_some_and(|share| (0.0..1.0).contains(&share) && share > 0.0)
+    );
+    let estimate = "/api/terrain/estimate";
+    let prepare = "/api/terrain/prepare";
+    let first = call(Method::POST, estimate, plan.clone(), StatusCode::OK).await;
+    assert!(first["dom_uncovered_pixels"].as_u64().unwrap() > 0);
+    assert_eq!(first["cache_hits"], 0);
+    call(Method::POST, prepare, plan.clone(), StatusCode::OK).await;
+    let prepared = terminal(&app, &cookie).await;
+    assert_eq!(prepared["job"]["state"], "terrain_ready", "{prepared}");
+    assert_eq!(prepared["terrain_sources"].as_array().unwrap().len(), 2);
+    assert_eq!(prepared["terrain_sources"][1]["product"], "dom");
+    assert_eq!(
+        prepared["terrain_sources"][1]["attribution"],
+        "Local Rio files"
+    );
+    let cached = call(Method::POST, estimate, plan.clone(), StatusCode::OK).await;
+    assert_eq!(cached["cache_hits"], cached["cache_total"]);
+
+    let cache_files = || {
+        std::fs::read_dir(root.path().join("shared-cache/composed"))
+            .unwrap()
+            .count()
+    };
+    let before = cache_files();
+    assert_eq!(
+        upload_file(endpoint, &surface, "overlap.tif").await.0,
+        StatusCode::OK
+    );
+    call(Method::POST, prepare, plan.clone(), StatusCode::CONFLICT).await;
+    let changed = call(Method::POST, estimate, plan.clone(), StatusCode::OK).await;
+    assert_ne!(
+        changed["registry_fingerprint"],
+        cached["registry_fingerprint"]
+    );
+    assert!(changed["cache_hits"].as_u64().unwrap() < cached["cache_hits"].as_u64().unwrap());
+    assert_eq!(cache_files(), before);
+    call(
+        Method::DELETE,
+        "/api/data-sources/rio-local/files/overlap.tif?product=dom",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cache_files(), before);
+    let restored = call(Method::POST, estimate, plan.clone(), StatusCode::OK).await;
+    assert_eq!(
+        restored["registry_fingerprint"],
+        cached["registry_fingerprint"]
+    );
+    assert_eq!(restored["cache_hits"], cached["cache_hits"]);
+
+    let changed_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.path().join("local-sources/rio-surface/Surface.TIFF"))
+        .unwrap();
+    changed_file
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000)),
+        )
+        .unwrap();
+    drop(changed_file);
+    let modified = call(Method::POST, estimate, plan.clone(), StatusCode::OK).await;
+    assert_ne!(
+        modified["registry_fingerprint"],
+        restored["registry_fingerprint"]
+    );
+    assert!(modified["cache_hits"].as_u64().unwrap() < restored["cache_hits"].as_u64().unwrap());
+    assert_eq!(cache_files(), before);
+
+    let mut ground_only = plan;
+    ground_only["terrain"]["dom_source"] = json!("none");
+    call(Method::POST, prepare, ground_only, StatusCode::OK).await;
+    let ground_only = terminal(&app, &cookie).await;
+    assert_eq!(
+        ground_only["job"]["state"], "terrain_ready",
+        "{ground_only}"
+    );
+    assert_eq!(ground_only["terrain"]["dom"], json!([]));
+    assert_eq!(cache_files(), before);
 }
 
 fn geographic(x: f64, y: f64) -> LonLat {
@@ -2327,7 +2590,12 @@ async fn live_coverage_reports_model_and_applies_terminal_clutter_override() {
 
     let root = tempfile::tempdir().unwrap();
     let (app, state) = app(root.path(), "");
-    let rf = crate::route_inputs::rf(&state.defaults["rf"]).unwrap();
+    // Uploaded ground files count as bare earth.
+    let rf = crate::route_inputs::rf(
+        &state.defaults["rf"],
+        crate::route_inputs::ModelContext::coverage(Default::default()),
+    )
+    .unwrap();
     let cookie = cookie(A);
     let mut payload = live_request(1_000.0, 50.0);
     payload["site"]["kind"] = json!("router");
@@ -2600,7 +2868,7 @@ async fn kartverket_http_prepares_reuses_cache_and_keeps_terrain_after_cancel_an
     let mut body = json!({
         "a": [a.latitude,a.longitude], "b": [b.latitude,b.longitude],
         "candidates": {"corridor_width_m": 10},
-        "terrain": {"requested_resolution_m": 10, "include_dom": false, "source": "kartverket-loopback", "fallback": false},
+        "terrain": {"requested_resolution_m": 10, "dom_source": "none", "source": "kartverket-loopback", "fallback": false},
     });
     let post = |url, data| api(&app, &cookie, Method::POST, url, data, StatusCode::OK);
     let estimate = post("/api/terrain/estimate", body.clone()).await;
@@ -2700,7 +2968,7 @@ async fn kartverket_http_prepares_reuses_cache_and_keeps_terrain_after_cancel_an
     assert_eq!(terminal(&app, &cookie).await["job"]["state"], "cancelled");
     drop(worker);
 
-    body["terrain"]["include_dom"] = json!(true);
+    body["terrain"]["dom_source"] = json!("auto");
     let job = post("/api/terrain/prepare", body.clone()).await;
     tokio::time::timeout(Duration::from_secs(5), requested.notified())
         .await

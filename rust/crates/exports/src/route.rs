@@ -10,7 +10,7 @@ use crate::{invalid, project, rows, site_coordinate, ExportError, Transform};
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::Write};
 
-const CSV_FIELDS: [&str; 23] = [
+const CSV_FIELDS: [&str; 25] = [
     "hop",
     "from",
     "to",
@@ -34,7 +34,18 @@ const CSV_FIELDS: [&str; 23] = [
     "reverse_terminal_clutter_db",
     "forward_step_allowance_db",
     "reverse_step_allowance_db",
+    "ground_data",
+    "clutter_source",
 ];
+
+/// Names of the ground or clutter data a route used, joined for one cell.
+pub(crate) fn source_names(propagation: &Value, key: &str) -> String {
+    rows(&propagation[key])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
 
 /// Stream the route DTO's active links in their persisted order.
 pub fn write_route_csv(output: impl Write, route: &Value) -> Result<(), ExportError> {
@@ -70,6 +81,8 @@ pub fn write_route_csv(output: impl Write, route: &Value) -> Result<(), ExportEr
         Some(false) => "False",
         None => "",
     };
+    let ground_data = source_names(&route["propagation"], "ground_sources");
+    let clutter_source = source_names(&route["propagation"], "clutter_sources");
     for (i, link) in rows(&route["links"]).iter().enumerate() {
         let f = &link["forward"];
         let r = &link["reverse"];
@@ -102,6 +115,8 @@ pub fn write_route_csv(output: impl Write, route: &Value) -> Result<(), ExportEr
             decimal(r["terminal_clutter_db"].as_f64(), 2),
             decimal(f["step_allowance_db"].as_f64(), 2),
             decimal(r["step_allowance_db"].as_f64(), 2),
+            ground_data.clone(),
+            clutter_source.clone(),
         ];
         if mesh {
             for endpoint in ["source_id", "target_id"] {
@@ -151,6 +166,11 @@ pub fn write_route_geojson(
     if route["mode"] == "mesh" {
         write!(out, "\"mode\":\"mesh\",\"client_pairs\":")?;
         serde_json::to_writer(&mut out, &route["client_pairs"])?;
+        write!(out, ",")?;
+    }
+    if !route["propagation"].is_null() {
+        write!(out, "\"propagation\":")?;
+        serde_json::to_writer(&mut out, &route["propagation"])?;
         write!(out, ",")?;
     }
     write!(out, "\"features\":[")?;

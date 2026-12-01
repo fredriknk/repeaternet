@@ -1,6 +1,7 @@
 //! Provider definitions, geographic selection, and terrain downloads.
 
 mod downloader;
+mod local;
 mod range;
 mod registry;
 mod schema;
@@ -12,6 +13,7 @@ pub use crate::tile_grid::{
     DownloadArea, DownloadPlan, DownloadTile, PlanOptions, Product, TileLimits,
 };
 pub use downloader::*;
+pub use local::{linked, valid_local_filename, validate_local_upload, LocalFileInfo};
 pub use registry::*;
 pub use schema::*;
 

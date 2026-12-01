@@ -5,7 +5,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Path, Request, State},
     http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{get, patch, post, put},
+    routing::{delete as delete_route, get, patch, post, put},
 };
 use repeaternet_project_store::{
     Error as StoreError, Project, ProjectStore, SHARED_WORKSPACE_KEY, normalize_project_name,
@@ -69,6 +69,16 @@ pub fn router(app: AppState) -> Router {
         .route(
             "/api/data-sources/preview",
             post(crate::source_http::preview),
+        )
+        .route(
+            "/api/data-sources/{id}/files",
+            get(crate::source_http::files).merge(post(crate::source_http::upload_file).layer(
+                DefaultBodyLimit::max(terrain_http::UPLOAD_LIMIT + 64 * 1024),
+            )),
+        )
+        .route(
+            "/api/data-sources/{id}/files/{name}",
+            delete_route(crate::source_http::delete_file),
         )
         .route(
             "/api/terrain/{kind}",
@@ -178,7 +188,7 @@ fn workspace_required() -> Response {
 }
 
 #[derive(Debug)]
-pub(crate) struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(StatusCode, String, Option<&'static str>);
 pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
@@ -186,7 +196,15 @@ impl ApiError {
         &self.1
     }
     pub(crate) fn new(status: StatusCode, detail: impl Into<String>) -> Self {
-        Self(status, detail.into())
+        Self(status, detail.into(), None)
+    }
+
+    pub(crate) fn field(
+        status: StatusCode,
+        field: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self(status, detail.into(), Some(field))
     }
 
     pub(crate) fn invalid(detail: impl Into<String>) -> Self {
@@ -212,7 +230,11 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        problem(self.0, &self.1)
+        if let Some(field) = self.2 {
+            (self.0, Json(json!({"detail": self.1, "field": field}))).into_response()
+        } else {
+            problem(self.0, &self.1)
+        }
     }
 }
 

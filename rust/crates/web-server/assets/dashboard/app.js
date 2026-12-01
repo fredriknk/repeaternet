@@ -11,7 +11,7 @@ let dismissedSearchRouters = null;
 let loadedSharedProject = null;
 let projectInfo = null, baseRf = null, baseCandidates = null, autosaveTimer = null;
 let calibration;
-const defaultTerrainOptions = {requested_resolution_m:10,auto_resolution:true,include_dom:true,source:'auto',fallback:true};
+const defaultTerrainOptions = {requested_resolution_m:10,auto_resolution:true,dom_source:'auto',source:'auto',fallback:true};
 let terrainOptions = {...defaultTerrainOptions}, preparingTerrain = false, coverageTimer = null, terrainLoaded = false;
 let dataSources = null, dataSourcesRevision = 0, dataSourcesError = '';
 let terrainPreviewTimer, terrainPreviewRequest = 0, terrainPreviewKey, terrainPreviewDomNote = '', terrainEstimateReview = null;
@@ -245,7 +245,7 @@ async function api(url, options={}, isCurrent=()=>true){
     const body=await response.json().catch(()=>({detail:response.statusText}));
     const detail=body.detail??body.error??response.statusText;
     const error=Error(typeof detail==='string'?detail:JSON.stringify(detail));
-    error.status=response.status;error.issues=body.issues;
+    error.status=response.status;error.issues=body.issues;error.field=body.field;
     if(editingProject&&editingProject===loadedSharedProject&&error.status===409&&error.message.includes('Reload the project')){
       error.projectConflict=true;
       if(isCurrent())showProjectConflict(error.message);
@@ -1364,7 +1364,42 @@ function group(parent,obj,defs){const box=document.createElement('div');box.clas
 function select(parent,obj,key,label,options,id){const l=document.createElement('label');l.textContent=label;const s=document.createElement('select');for(const [value,text] of options)s.add(new Option(text,value));s.value=obj[key];if(id){s.id=id;mapEditControl(s);}s.onchange=()=>{if(mapEditsLocked()){s.value=obj[key];return;}obj[key]=s.value;recordEdit();invalidate(label.toLowerCase());if(id||obj===candidates)scheduleCoverageCheck();};l.append(s);parent.append(l);}
 function details(title,parent=$('settings')){const d=document.createElement('details'),s=document.createElement('summary');s.textContent=title;d.append(s);parent.append(d);return d;}
 function diffractionModelName(model){
-  return {delta_bullington:'Delta-Bullington',bullington:'Bullington',deygout3:'Deygout 3-edge'}[model]||'Unknown model';
+  return {auto:'Automatic engine',delta_bullington:'Delta-Bullington',bullington:'Bullington',deygout3:'Deygout 3-edge'}[model]||'Unknown model';
+}
+function groundModelName(ground){
+  return ground==='surface_model'?'surface model terrain':'bare-earth terrain';
+}
+function propagationSummaryText(propagation){
+  if(!propagation)return '';
+  const engine=diffractionModelName(propagation.diffraction_model);
+  const list=names=>names?.length?names.join(', '):'none';
+  const clutter=propagation.terminal_clutter_applied?`${list(propagation.clutter_sources)} (P.2108 terminal clutter)`:'none';
+  const correction=`${formatMetric(propagation.model_correction_db)} dB${propagation.model_correction_automatic?' (calibrated)':''}`;
+  return `Engine · ${engine}${propagation.diffraction_model_setting==='auto'?` (automatic for ${groundModelName(propagation.ground_model)})`:''}. Ground data · ${list(propagation.ground_sources)}. Clutter source · ${clutter}. Model correction · ${correction}. Coverage uses ${diffractionModelName(propagation.coverage_diffraction_model)}.`;
+}
+function modelCorrectionSetting(parent){
+  const automatic=rf.model_correction_db===null||rf.model_correction_db===undefined;
+  const wrapper=document.createElement('div');wrapper.className='model-correction-setting';
+  const mode=document.createElement('select');mode.id='model-correction-mode';mapEditControl(mode);
+  mode.add(new Option('Automatic · by terrain','auto'));mode.add(new Option('Custom value','custom'));
+  mode.value=automatic?'auto':'custom';
+  const modeLabel=document.createElement('label');modeLabel.textContent='Model correction';modeLabel.append(mode);
+  wrapper.append(modeLabel);
+  const custom=document.createElement('div');custom.hidden=automatic;
+  const draft={model_correction_db:automatic?calibration.model_correction_db:rf.model_correction_db};
+  validatedSetting(custom,draft,'model_correction_db','Model correction · dB','model-correction-db',0,20);
+  const field=custom.querySelector('#model-correction-db');
+  // validatedSetting records the edit after updating the draft; mirror it into the plan first.
+  field.addEventListener('change',()=>{if(!mapEditsLocked()&&field.validity.valid&&field.value.trim())rf.model_correction_db=field.valueAsNumber;},{capture:true});
+  mode.onchange=()=>{
+    if(mapEditsLocked()){mode.value=rf.model_correction_db==null?'auto':'custom';return;}
+    custom.hidden=mode.value==='auto';
+    rf.model_correction_db=mode.value==='auto'?null:draft.model_correction_db;
+    recordEdit();invalidate('model correction');scheduleCoverageCheck();
+    if(!custom.hidden)field.focus();
+  };
+  wrapper.append(custom);
+  parent.append(wrapper);
 }
 function validatedSetting(parent,obj,key,label,id,min,max=null,step='any'){
   const field=mapEditControl(input(parent,obj,key,label)),error=mapText('span',max===null?`Enter a whole number of at least ${min}.`:`Enter a value between ${min} and ${max}.`);
@@ -1395,22 +1430,25 @@ function buildPropagationSettings(parent){
   const block=document.createElement('div');block.id='propagation-model-settings';block.className='propagation-model-settings';
   block.append(mapText('h3','Propagation model'));
   select(block,rf,'diffraction_model','Diffraction model',[
-    ['delta_bullington','Delta-Bullington (recommended)'],
-    ['bullington','Bullington (previous default)'],
-    ['deygout3','Deygout 3-edge (route search; live coverage uses delta-Bullington)']
+    ['auto','Automatic · by terrain (recommended)'],
+    ['deygout3','Deygout 3-edge (route search; coverage uses Delta-Bullington)'],
+    ['delta_bullington','Delta-Bullington'],
+    ['bullington','Bullington (previous default)']
   ],'diffraction-model');
   select(block,rf,'obstacle_surface','Diffraction surface',[
     ['ground','Ground (DTM, recommended)'],
     ['surface','Surface with trees and buildings (DOM, very pessimistic)']
   ],'obstacle-surface');
-  validatedSetting(block,rf,'model_correction_db','Model correction · dB','model-correction-db',0,20);
+  modelCorrectionSetting(block);
   const help=details('Help: propagation model',block);help.id='propagation-model-help';help.className='help-disclosure';
-  const {terminal_clutter_radius_m:radius,model_correction_db:correction,coarse_step_allowance_db:allowances}=calibration;
+  const {terminal_clutter_radius_m:radius,coarse_step_allowance_db:allowances,engines}=calibration;
+  const bare=engines?.bare_earth,surface=engines?.surface_model;
   const coarserSteps=allowances.slice(1).map(([step,db])=>`${formatMetric(db)} dB at ${step} m`).join(' and ');
   help.append(
-    mapText('p','Bullington represents terrain as a single edge. Delta-Bullington adds a smooth-Earth correction. Deygout considers up to three edges in route search. Live coverage uses Delta-Bullington in its place.'),
-    mapText('p',`Ground elevation (DTM) is recommended. Trees do not behave like sharp terrain edges. Using surface elevation (DOM) for diffraction overestimated loss by about 21 dB in the calibration. Terminal clutter uses surface height above ground within ${radius} m of the site. It improved predictions for rooftop and mast relays. Handheld predictions did not improve.`),
-    mapText('p',`The initial calibration found predictions a few dB too optimistic, so the default correction adds ${formatMetric(correction)} dB of loss. Saved coverage also allows for ridges missed by coarse sampling (calibration found ${coarserSteps} relative to the fine-step baseline). These values may change after more measurements.`)
+    mapText('p','Bullington represents terrain as a single edge. Delta-Bullington adds a smooth-Earth correction. Deygout considers up to three edges. Coverage, live and saved, always uses Delta-Bullington, because Deygout cannot follow a dragged site.'),
+    mapText('p',`Automatic picks the engine that predicted measured MeshCore links best on each kind of terrain. On bare-earth terrain such as Kartverket's, route search uses ${diffractionModelName(bare?.route)} with a ${formatMetric(bare?.model_correction_db)} dB correction. On surface models such as Copernicus GLO-30, where trees and buildings are part of the ground, it uses ${diffractionModelName(surface?.route)} with a ${formatMetric(surface?.model_correction_db)} dB correction.`),
+    mapText('p',`Ground elevation (DTM) is recommended for diffraction. Trees do not behave like sharp terrain edges, and surface elevation (DOM) as an obstacle made predictions 20 dB or more too pessimistic. Terminal clutter (ITU-R P.2108) instead uses the surface height above ground within ${radius} m of each site. It applies only where the project has surface data (DOM), from Kartverket or a clutter source you add under Data sources. Set realistic antenna heights: an antenna below the surrounding trees or roofs loses several dB.`),
+    mapText('p',`Saved coverage also allows for ridges missed by coarse sampling (calibration found ${coarserSteps} relative to the fine-step baseline). These are predictions calibrated on about a week of measurements, and the values may change after more.`)
   );
   parent.append(block);
 }
@@ -1637,32 +1675,51 @@ function sourceCoverageLabel(definition){
   return bounds?`Bounds ${bounds}`:'Global';
 }
 function updateTerrainSourceSelect(){
-  const select=$('terrain-source');
-  const options=[new Option('Automatic · best available','auto')];
   const providers=dataSources?.terrain||[];
-  for(const provider of providers.filter(item=>item.enabled!==false)){
-    options.push(new Option(`${provider.name} · ${provider.resolution_m} m · ${sourceCoverageLabel(provider)}`,provider.id));
+  for(const [id,selection,product] of [
+    ['terrain-source','source','dtm'],['terrain-dom-source','dom_source','dom']
+  ]){
+    const select=$(id),selected=terrainOptions[selection];
+    const options=[new Option('Automatic · best available','auto')];
+    for(const provider of providers.filter(item=>item.enabled!==false&&item.products?.includes(product))){
+      options.push(new Option(`${provider.name} · ${provider.resolution_m} m · ${sourceCoverageLabel(provider)}`,provider.id));
+    }
+    if(product==='dom')options.push(new Option('None · no terminal clutter','none'));
+    if(!options.some(option=>option.value===selected)){
+      const name=providers.find(provider=>provider.id===selected)?.name;
+      const savedLabel=product==='dom'?'Saved clutter source':'Saved terrain source';
+      const unavailable=new Option(`${name||savedLabel} · unavailable`,selected);
+      unavailable.disabled=true;
+      options.push(unavailable);
+    }
+    select.replaceChildren(...options);
+    select.value=selected;
   }
-  if(!options.some(option=>option.value===terrainOptions.source)){
-    const name=providers.find(provider=>provider.id===terrainOptions.source)?.name;
-    options.push(new Option(name?`${name} · unavailable`:'Saved terrain source · unavailable',terrainOptions.source));
-    options.at(-1).disabled=true;
-  }
-  select.replaceChildren(...options);select.value=terrainOptions.source;
   $('terrain-fallback-label').hidden=terrainOptions.source==='auto';
+  const unavailable=dataSources&&$('terrain-dom-source').selectedOptions[0]?.disabled;
+  setTerrainDomError(unavailable?'Choose an enabled clutter source.':'');
+}
+function setTerrainDomError(message,focus=false){
+  const field=$('terrain-dom-source'),error=$('terrain-dom-error');
+  field.setAttribute('aria-invalid',String(!!message));
+  error.textContent=message;
+  error.hidden=!message;
+  if(message&&focus){
+    setPlanSection('terrain-setup');
+    field.focus();
+  }
 }
 function syncTerrainControls(){
   $('terrain-resolution').value=terrainOptions.requested_resolution_m;
   $('terrain-resolution').removeAttribute('aria-invalid');
   $('terrain-resolution-error').hidden=true;
   $('terrain-auto').checked=terrainOptions.auto_resolution;
-  $('terrain-dom').checked=terrainOptions.include_dom;
   $('terrain-fallback').checked=terrainOptions.fallback;
   updateTerrainSourceSelect();
 }
 function readTerrainControls(){
   terrainOptions={...terrainOptions,
-    auto_resolution:$('terrain-auto').checked,include_dom:$('terrain-dom').checked,
+    auto_resolution:$('terrain-auto').checked,dom_source:$('terrain-dom-source').value,
     source:$('terrain-source').value,fallback:$('terrain-fallback').checked};
   const resolution=$('terrain-resolution').value.trim();
   if(resolution&&$('terrain-resolution').validity.valid)terrainOptions.requested_resolution_m=Number(resolution);
@@ -1679,7 +1736,9 @@ function validTerrainResolution(){
 }
 function editTerrainControls(event){
   if(mapEditsLocked()||(event.target.id==='terrain-resolution'&&!validTerrainResolution()))return;
-  readTerrainControls();recordEdit();invalidate('terrain settings');scheduleCoverageCheck();
+  readTerrainControls();
+  if(event.target.id==='terrain-dom-source')setTerrainDomError('');
+  recordEdit();invalidate('terrain settings');scheduleCoverageCheck();
 }
 function setTerrainDomNote(){
   const copy=$('terrain-dom-note');
@@ -1720,10 +1779,14 @@ async function previewTerrainSources(snapshot,request=++terrainPreviewRequest){
     const caveats=[...new Set((preview.sources||[]).filter(source=>source.surface_model&&source.role!=='fallback').map(source=>source.name))];
     const caveat=caveats.length?` Surface models such as ${caveats.join(', ')} can include trees and buildings, so ground clearance is approximate.`:'';
     copy.textContent=`For this route: ${preview.summary}${/[.!?]$/.test(preview.summary)?'':'.'}${caveat}`;
-    terrainPreviewDomNote=preview.dom_available===false?'No surface terrain (DOM) source covers this route.':'';
+    const partial=preview.dom_uncovered_share>0&&preview.dom_uncovered_share<1
+      ? ` · about ${Math.max(1,Math.round(preview.dom_uncovered_share*100))}% of the route area is outside its coverage`
+      : '';
+    terrainPreviewDomNote=preview.dom_unavailable_reason||(preview.dom_source_name?`Clutter source · ${preview.dom_source_name}${partial}.`:'');
   }catch(error){
     if(request!==terrainPreviewRequest)return;
     copy.textContent=`Could not preview terrain sources. ${error.message}`;
+    if(error.field==='terrain.dom_source')setTerrainDomError(error.message);
     terrainPreviewDomNote='';
   }
   copy.hidden=false;
@@ -1766,7 +1829,7 @@ function loadDataSources(){
   return sourceRegistryRequest;
 }
 
-const sourceKindLabels={wcs:'WCS',cog:'COG',cog_tiles:'COG tiles',xyz:'XYZ map tiles',wms:'WMS map'};
+const sourceKindLabels={wcs:'WCS',cog:'COG',cog_tiles:'COG tiles',local:'Local GeoTIFF files',xyz:'XYZ map tiles',wms:'WMS map'};
 let sourceDialogOpener, sourceEditorOpener, sourceEditorLocation, sourceSavePending=false;
 function sourceDialogStatus(message=''){
   const copy=$('data-sources-status');
@@ -1951,6 +2014,7 @@ function makeSourceField(path,label,type,value,{placeholder,readOnly=false}={}){
   return wrapper;
 }
 function sourceProductFields(kind){
+  if(kind==='local')return [['directory','Directory name','text']];
   if(kind==='cog')return [['url','GeoTIFF URL','text']];
   if(kind==='cog_tiles')return [
     ['url_template','Tile URL template','text',undefined,'https://example.org/dem/{NS}{lat2}{EW}{lon3}.tif'],
@@ -1967,11 +2031,196 @@ function sourceProductFields(kind){
     ['per_crs','Per-CRS endpoints and coverage names · JSON object','json']
   ];
 }
+function localSourceFilesPanel(definition,product,idField,productFields){
+  const directory=productFields.querySelector('[data-source-path]');
+  const panel=document.createElement('div'),tools=document.createElement('div'),list=document.createElement('ul');
+  const picker=document.createElement('input'),add=document.createElement('button'),useBounds=document.createElement('button');
+  const status=document.createElement('p'),error=document.createElement('p');
+  const saved=sourceEditorLocation?.original;
+  const segment=saved?.kind==='local'&&saved.products?.[product]?.directory;
+  const label=product.toUpperCase();
+  const url=`/api/data-sources/${encodeURIComponent(saved?.id)}/files`;
+  const query=`?product=${product}`;
+  const current=()=>panel.isConnected&&$('data-sources-dialog').open&&!$('data-source-editor').hidden;
+  const savedDirectory=()=>segment&&idField.value.trim()===saved.id&&directory.value.trim()===segment;
+  let defaultDirectory=!definition.products?.[product]?.directory, files=[], loaded=false, loading=false;
+  panel.className='source-file-panel';
+  tools.className='source-row-actions';
+  list.className='source-list';
+  picker.type='file';
+  picker.multiple=true;
+  picker.accept='.tif,.tiff';
+  picker.hidden=true;
+  add.type=useBounds.type='button';
+  useBounds.disabled=true;
+  add.className='source-file-add';
+  add.textContent='Add GeoTIFF files…';
+  add.setAttribute('aria-label',`Add ${label} GeoTIFF files`);
+  useBounds.textContent='Use bounds of the files';
+  useBounds.setAttribute('aria-label',`Use bounds of the ${label} files`);
+  error.id=`source-field-products-${product}-file-error`;
+  error.className='field-error';
+  error.hidden=true;
+  status.className='hint';
+  status.setAttribute('role','status');
+  tools.append(add,useBounds,picker);
+  panel.append(tools,status,error,list);
+  const fieldError=(message,target=add)=>{
+    const marked=panel.querySelector('[aria-invalid="true"]');
+    marked?.removeAttribute('aria-invalid');marked?.removeAttribute('aria-describedby');
+    error.textContent=message;
+    error.hidden=!message;
+    if(message){
+      target.setAttribute('aria-invalid','true');
+      target.setAttribute('aria-describedby',error.id);
+      target.after(error);
+      target.focus();
+    }
+  };
+  const refreshVisibility=()=>{
+    if(defaultDirectory){
+      const id=idField.value.trim();
+      directory.value=id?`${id.slice(0,44)}-${product}`:'';
+    }
+    const visible=!!savedDirectory();
+    if(!current())return;
+    tools.hidden=list.hidden=!visible;
+    if(!visible){
+      status.textContent='Save the source to manage its GeoTIFF files.';
+    }else if(!loaded&&!loading){
+      void refreshFiles();
+    }else if(loaded){
+      status.textContent=files.length?'':'No GeoTIFF files in this directory.';
+    }
+  };
+  const fileButton=(file)=>{
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent='Remove';
+    button.setAttribute('aria-label',`Remove ${file.name}`);
+    button.onclick=async()=>{
+      if(sourceSavePending||mapEditsLocked()||!savedDirectory())return;
+      const confirmed=await askActionDialog({
+        title:`Remove 1 ${label} file (${formatBytes(file.bytes)}) from ${saved.name}?`,
+        copy:`Remove ${file.name} from this source for all projects on the server.`,
+        confirm:'Remove file',danger:true
+      });
+      if(!confirmed||!current()||!savedDirectory())return;
+      await changeFiles(async()=>{
+        await api(`${url}/${encodeURIComponent(file.name)}${query}`,{method:'DELETE'});
+        status.textContent=`${file.name} removed.`;
+      },button);
+    };
+    return button;
+  };
+  async function refreshFiles({focus=false,keepStatus=false}={}){
+    loading=true;
+    if(!keepStatus)status.textContent='Loading GeoTIFF files…';
+    try{
+      const result=await api(url+query);
+      if(!current())return;
+      files=result.files;
+      list.replaceChildren();
+      for(const file of files){
+        const row=document.createElement('li'),name=document.createElement('strong'),meta=document.createElement('p');
+        const controls=document.createElement('div');
+        name.textContent=file.name;
+        const bounds=file.bounds?.map(value=>value.toFixed(6)).join(', ');
+        meta.textContent=[formatBytes(file.bytes),file.crs,bounds&&`Bounds [${bounds}]`,file.error].filter(Boolean).join(' · ');
+        controls.className='source-row-actions';
+        controls.append(fileButton(file));
+        row.append(name,meta,controls);
+        list.append(row);
+      }
+      loaded=true;
+      useBounds.disabled=!files.some(file=>file.bounds);
+      if(!keepStatus)status.textContent=files.length?'':'No GeoTIFF files in this directory.';
+      if(focus&&savedDirectory())add.focus();
+    }catch(failure){
+      if(current()){
+        status.textContent='';
+        fieldError(failure.message);
+      }
+    }finally{loading=false;}
+  }
+  async function changeFiles(action,target){
+    if(sourceSavePending||mapEditsLocked()||!savedDirectory())return;
+    sourceSavePending=true;
+    panel.setAttribute('aria-busy','true');
+    fieldError('');
+    try{
+      await action();
+      refreshAfterFilesChange();
+      if(current())await refreshFiles({focus:true,keepStatus:true});
+    }catch(failure){
+      if(current()){
+        status.textContent='';
+        fieldError(failure.message,target);
+      }
+    }finally{
+      sourceSavePending=false;
+      panel.removeAttribute('aria-busy');
+    }
+  }
+  add.onclick=()=>{
+    if(!sourceSavePending&&!mapEditsLocked()&&savedDirectory())picker.click();
+  };
+  picker.onchange=()=>{
+    const selected=[...picker.files];
+    picker.value='';
+    if(!selected.length)return;
+    void changeFiles(async()=>{
+      let uploaded=0;
+      try{
+        for(const file of selected){
+          status.textContent=`Uploading ${file.name} (${uploaded+1} of ${selected.length})…`;
+          const form=new FormData();
+          form.append('file',file);
+          await api(url+query,{method:'POST',body:form});
+          uploaded++;
+        }
+      }catch(failure){
+        if(uploaded){
+          refreshAfterFilesChange();
+          if(current())await refreshFiles({keepStatus:true});
+        }
+        throw Error(`Uploaded ${uploaded} of ${selected.length} files. ${failure.message}`);
+      }
+      status.textContent=`Added ${uploaded} GeoTIFF ${uploaded===1?'file':'files'}.`;
+    },add);
+  };
+  useBounds.onclick=()=>{
+    const bounds=files.reduce((union,file)=>{
+      if(!file.bounds)return union;
+      if(!union)return file.bounds;
+      const [w,s,e,n]=file.bounds;
+      return [Math.min(union[0],w),Math.min(union[1],s),Math.max(union[2],e),Math.max(union[3],n)];
+    },null);
+    if(!bounds)return;
+    const coverageType=$('source-field-coverage-type'),bbox=$('source-field-coverage-bbox');
+    coverageType.value='bbox';
+    coverageType.onchange();
+    bbox.value=JSON.stringify(bounds);
+    bbox.focus();
+    sourceDialogStatus('File bounds copied. Save the source to apply them.');
+  };
+  directory.oninput=()=>{defaultDirectory=false;refreshVisibility();};
+  idField.addEventListener('input',refreshVisibility);
+  if(defaultDirectory&&idField.value.trim())directory.value=`${idField.value.trim().slice(0,44)}-${product}`;
+  tools.hidden=list.hidden=!savedDirectory();
+  queueMicrotask(refreshVisibility);
+  return panel;
+}
+function refreshAfterFilesChange(){
+  applySourceRegistry(dataSources);
+  invalidateCoverageEstimate('Data source files changed. Review a new coverage estimate before calculating.');
+}
 function renderSourceFields(definition){
   const fields=$('data-source-fields');
   fields.replaceChildren();
   const {kind}=definition;
-  const terrain=['wcs','cog','cog_tiles'].includes(kind);
+  const terrain=['wcs','cog','cog_tiles','local'].includes(kind);
+  const local=kind==='local';
   const secretHeaders=Object.values(sourceEditorLocation?.original?.headers||{}).includes('***');
   const add=(path,label,type,value,options)=>fields.appendChild(makeSourceField(path,label,type,value,options));
   add('kind','Kind',Object.entries(sourceKindLabels),kind).querySelector('select').onchange=event=>{
@@ -1985,7 +2234,7 @@ function renderSourceFields(definition){
     $('source-field-kind').focus();
   };
   add('name','Name','text',definition.name);
-  add('id','Source ID','text',definition.id,{placeholder:'example-elevation',readOnly:secretHeaders});
+  const idField=add('id','Source ID','text',definition.id,{placeholder:'example-elevation',readOnly:secretHeaders}).querySelector('input');
   add('attribution','Attribution','text',definition.attribution);
   add('enabled','Enabled','checkbox',definition.enabled!==false);
   const coverage=definition.coverage||{type:'global'};
@@ -2009,15 +2258,17 @@ function renderSourceFields(definition){
     add('surface_model','Ground data is a surface model','checkbox',definition.surface_model);
     add('license','Licence','text',definition.license);
     add('homepage','Homepage URL','text',definition.homepage);
-    add('max_concurrency','Maximum concurrent requests','number',definition.max_concurrency);
-    add('headers','HTTP headers · JSON object','json',definition.headers);
+    if(!local){
+      add('max_concurrency','Maximum concurrent requests','number',definition.max_concurrency);
+      add('headers','HTTP headers · JSON object','json',definition.headers);
+    }
     if(kind==='wcs')add('crs_rule','Target CRS rule',[['','Automatic'],['nearest_utm','Nearest UTM zone'],['norway_utm','Norway UTM zones']],definition.crs_rule);
     if(kind==='cog_tiles')add('missing_tile','Missing tiles',[['nodata','No data'],['sea_level','Sea level (0 m)']],definition.missing_tile??'nodata');
     for(const [product,label] of [['dtm','Ground (DTM)'],['dom','Surface (DOM)']]){
       const group=document.createElement('fieldset'),legend=document.createElement('legend');
       legend.textContent=label;
       const path=`products.${product}`,value=definition.products?.[product];
-      const toggle=makeSourceField(path,`Offer ${product==='dtm'?'ground':'surface'} elevation`,'checkbox',!!value||(!definition.products&&product==='dtm'));
+      const toggle=makeSourceField(path,`Offer ${product==='dtm'?'ground':'surface'} elevation`,'checkbox',!!value||(!definition.products&&product===(local?'dom':'dtm')));
       toggle.querySelector('input').dataset.sourceType='product';
       group.append(legend,toggle);
       const productFields=document.createElement('fieldset');
@@ -2025,6 +2276,7 @@ function renderSourceFields(definition){
       for(const [key,fieldLabel,type,defaultValue,placeholder] of sourceProductFields(kind)){
         productFields.append(makeSourceField(`${path}.${key}`,fieldLabel,type,value?.[key]??defaultValue,{placeholder}));
       }
+      if(local)productFields.append(localSourceFilesPanel(definition,product,idField,productFields));
       group.append(productFields);
       const input=toggle.querySelector('input');
       input.onchange=()=>{productFields.hidden=productFields.disabled=!input.checked;};
@@ -2113,8 +2365,8 @@ function showSourceEditorIssues(issues,prefix=''){
   sourceDialogStatus(unmatched.length?sourceIssueSummary(unmatched):'Review the highlighted fields.');
   (first||$('data-sources-status')).focus();
 }
-function openSourceEditor(location,opener){
-  if(sourceSavePending||mapEditsLocked()||!dataSources)return;
+function openSourceEditor(location,opener,afterSave=false){
+  if((sourceSavePending&&!afterSave)||mapEditsLocked()||!dataSources)return;
   const definition=location?dataSources.custom[location.key][location.index]:{kind:'wcs'};
   sourceEditorLocation={...location,original:definition};
   sourceEditorOpener=opener;
@@ -2126,7 +2378,9 @@ function openSourceEditor(location,opener){
   $('add-data-source').hidden=true;
   $('data-source-editor').hidden=false;
   $('data-sources-title').textContent=location?'Edit source':'Add source';
-  $('source-field-kind').focus();
+  const target=afterSave&&[...$('data-source-fields').querySelectorAll('.source-file-add')]
+    .find(button=>button.checkVisibility());
+  (target||$('source-field-kind')).focus();
 }
 function closeSourceEditor(){
   $('data-source-editor').hidden=true;
@@ -2165,8 +2419,8 @@ async function submitSourceEditor(event){
   if(issues.length){showSourceEditorIssues(issues);return;}
   const {key,index,original}=location;
   const group=['xyz','wms'].includes(definition.kind)?'basemaps':'terrain';
-  if(group==='terrain'&&definition.id==='auto'){
-    showSourceEditorIssues([{path:'id',message:'Choose an ID other than auto, which is reserved for automatic selection.'}]);return;
+  if(group==='terrain'&&['auto','none'].includes(definition.id)){
+    showSourceEditorIssues([{path:'id',message:'Choose an ID other than auto or none.'}]);return;
   }
   if(definition.id!==original.id&&Object.values(original.headers||{}).includes('***')&&Object.values(definition.headers||{}).includes('***')){
     showSourceEditorIssues([{path:'id',message:'To change this ID, first replace the redacted header values.'}]);return;
@@ -2196,8 +2450,14 @@ async function submitSourceEditor(event){
     if(!dialog.open)return;
     renderDataSourceRows();
     if(current()){
-      if(key)sourceEditorOpener.dataset.sourceId=definition.id;
-      closeSourceEditor();
+      if(definition.kind==='local'&&!jsonPanel.open){
+        fields.inert=false;
+        openSourceEditor({key:group,index:destination},[...$('data-sources-list').querySelectorAll('[data-source-action="Edit"]')]
+          .find(button=>button.dataset.sourceId===definition.id)||sourceEditorOpener,true);
+      }else{
+        if(key)sourceEditorOpener.dataset.sourceId=definition.id;
+        closeSourceEditor();
+      }
     }else focusSourceDialogControl(document.activeElement);
     sourceDialogStatus(`${definition.name} saved.`);
   }catch(error){
@@ -3174,7 +3434,7 @@ document.querySelectorAll('[data-clear]').forEach(button=>button.onclick=async()
   if(!await askActionDialog({title,copy:routeCopy+coverageCopy,confirm:'Clear tiles',danger:true}))return;
   try{await api('/api/terrain/'+kind,{method:'DELETE'});invalidate();await refresh();await updateTerrainCoverage();}catch(error){status(error.message,true);}
 });
-for(const id of ['terrain-resolution','terrain-auto','terrain-dom','terrain-source','terrain-fallback'])$(id).onchange=editTerrainControls;
+for(const id of ['terrain-resolution','terrain-auto','terrain-dom-source','terrain-source','terrain-fallback'])$(id).onchange=editTerrainControls;
 function terrainFromCache(estimate){
   return estimate?.cache_total>0&&estimate.cache_hits===estimate.cache_total;
 }
@@ -3210,7 +3470,12 @@ function renderTerrainEstimateDetail(container,estimate){
     }
     container.append(list);
   }
-  const messages=[estimate.dom_unavailable_reason&&`Ground only. ${estimate.dom_unavailable_reason}`,...(estimate.warnings||[])];
+  const messages=[
+    estimate.dom_unavailable_reason,
+    estimate.replaced_dom_tiles>0&&`Replaces ${estimate.replaced_dom_tiles} previously downloaded surface ${estimate.replaced_dom_tiles===1?'tile':'tiles'} in this project.`,
+    estimate.dom_uncovered_pixels>0&&`About ${estimate.dom_uncovered_pixels.toLocaleString()} surface grid pixels are outside ${estimate.dom_source_name} coverage. Gaps will be left empty.`,
+    ...(estimate.warnings||[])
+  ];
   for(const message of messages.filter(Boolean)){
     const warning=document.createElement('p');
     warning.className='hint';
@@ -3235,8 +3500,10 @@ async function estimateTerrain(){
     $('terrain-estimate').hidden=false;$('prepare-terrain').hidden=false;
     $('prepare-terrain').textContent=terrainFromCache(estimate)?cachedTerrainAction(estimate):'Download terrain';
     status('Terrain estimate ready. Review it before starting.');
-  }catch(error){status(error.message,true);}
-  finally{button.disabled=mapEditsLocked();}
+  }catch(error){
+    if(error.field==='terrain.dom_source')setTerrainDomError(error.message,true);
+    status(error.message,true);
+  }finally{button.disabled=mapEditsLocked();}
 }
 $('estimate-terrain').onclick=estimateTerrain;
 async function startTerrainPreparation(operation=createRouteOperation()){
@@ -3258,10 +3525,15 @@ $('prepare-terrain').onclick=async()=>{
   if(!review||mapEditsLocked()||!validTerrainResolution())return;
   const {estimate,operation}=review;
   const action=terrainFromCache(estimate)?cachedTerrainAction(estimate):'Download terrain';
-  if(!await askActionDialog({title:action+'?',copy:`${estimate.summary}. ${terrainEstimateCost(estimate)}`,confirm:action}))return;
+  if(!await askActionDialog({title:action+'?',copy:`${estimate.summary}. ${terrainEstimateCost(estimate)}`,terrainEstimate:estimate,confirm:action}))return;
   if(review!==terrainEstimateReview)return;
   try{await startTerrainPreparation(operation);}
-  catch(error){if(error.status===409)clearTerrainEstimateReview();if(!busy)updateJobCard({kind:'terrain',state:'failed',phase:'Terrain preparation did not start',message:error.message});status(error.message,true);}
+  catch(error){
+    if(error.status===409)clearTerrainEstimateReview();
+    if(error.field==='terrain.dom_source')setTerrainDomError(error.message,true);
+    if(!busy)updateJobCard({kind:'terrain',state:'failed',phase:'Terrain preparation did not start',message:error.message});
+    status(error.message,true);
+  }
   finally{syncCoverageLocks();}
 };
 function routeOperationIsCurrent(operation){return operation.projectId===(projectInfo?.active_id||null)&&operation.revision===saveRevision&&routeLocationsReady()&&operation.fingerprint===JSON.stringify(plan());}
@@ -3319,6 +3591,14 @@ $('coverage-baseline-run').onchange=()=>updateComparisonReferenceOptions(compari
 $('coverage-load-run').onclick=()=>void loadSavedCoverageRun();$('coverage-reconnect').onclick=()=>{if(coverageJob?.job_id)void pollCoverage(coverageJob.job_id);};$('coverage-legend-search').oninput=renderCoverageLegend;
 map.on('moveend',invalidateChangedCoverageExtent);
 document.querySelectorAll('[data-height-preset]').forEach(button=>button.onclick=()=>applyCoverageHeightPreset(Number(button.dataset.heightPreset)));
+function loadTerrainOptions(saved){
+  const options={...defaultTerrainOptions};
+  for(const [key,value] of Object.entries(options)){
+    if(typeof saved?.[key]===typeof value)options[key]=saved[key];
+  }
+  if(saved?.dom_source===undefined&&saved?.include_dom===false)options.dom_source='none';
+  return options;
+}
 function plan(){return {format:'repeaternet-web',version:1,mode:routeMode,clients:clone(meshClients),mesh_paint:clone(meshPaint),a:planEndpoint('a'),b:planEndpoint('b'),rf,candidates,terrain:terrainOptions,coverage:coverageSettings,coverage_targets:{type:'FeatureCollection',features:clone(coverageTargets)},search_effort:searchEffort,known_routers:selectedKnownRouters(),manual_routers:clone(manualRouters),endpoint_names:clone(endpointNames),...(dismissedSearchRouters?{dismissed_search_routers:dismissedSearchRouters}:{}),...(planExclusions===undefined?{}:{exclusions_wgs84:clone(planExclusions)})};}
 function loadRfSettings(saved){
   const settings={...baseRf,...saved};
@@ -3334,7 +3614,7 @@ function load(data){if((data.mode!=='mesh'&&(!Array.isArray(data.a)||!Array.isAr
   planExclusions=data.exclusions_wgs84;
   const dismissed=data.dismissed_search_routers;
   dismissedSearchRouters=typeof dismissed?.job_id==='string'&&Array.isArray(dismissed.ids)?clone(dismissed):null;
-  candidates={...baseCandidates,...data.candidates};delete candidates.maximum_solution_routers;if(!candidates.infrastructure_policy)candidates.infrastructure_policy='existing_and_proposed';terrainOptions={...defaultTerrainOptions,...(data.terrain||{})};for(const [key,defaultValue] of Object.entries(defaultTerrainOptions)){if(typeof terrainOptions[key]!==typeof defaultValue)terrainOptions[key]=defaultValue;}coverageSettings={...JSON.parse(JSON.stringify(defaultCoverageSettings)),...(data.coverage||{}),client:{...defaultCoverageSettings.client,...(data.coverage?.client||{})}};coverageTargets=Array.isArray(data.coverage_targets?.features)?clone(data.coverage_targets.features):[];coverageTargetStates=new Map();syncTerrainControls();syncCoverageInputs();searchEffort=data.search_effort||'balanced';$('search-effort').value=searchEffort;meshcoreRouters=Array.isArray(data.known_routers)?data.known_routers.map(router=>({...router,provenance:router.provenance||'saved plan'})):[];routerPolicies=new Map(meshcoreRouters.map(router=>[router.id,router.policy||'optional']));if(!meshcoreRouters.some(router=>router.id===selectedKnownRouterId))selectedKnownRouterId=null;manualRouters=Array.isArray(data.manual_routers)?clone(data.manual_routers):[];ensureManualRouterNames();mark('a',data.a||[59.9139,10.7522]);mark('b',data.b||[59.95,10.85]);coords('a');coords('b');buildSettings();syncPlanningMode();renderMeshcoreRouters();renderManualRouters();renderCoverageTargets();invalidate();$('fit').click();scheduleCoverageCheck();}
+  candidates={...baseCandidates,...data.candidates};delete candidates.maximum_solution_routers;if(!candidates.infrastructure_policy)candidates.infrastructure_policy='existing_and_proposed';terrainOptions=loadTerrainOptions(data.terrain);coverageSettings={...JSON.parse(JSON.stringify(defaultCoverageSettings)),...(data.coverage||{}),client:{...defaultCoverageSettings.client,...(data.coverage?.client||{})}};coverageTargets=Array.isArray(data.coverage_targets?.features)?clone(data.coverage_targets.features):[];coverageTargetStates=new Map();syncTerrainControls();syncCoverageInputs();searchEffort=data.search_effort||'balanced';$('search-effort').value=searchEffort;meshcoreRouters=Array.isArray(data.known_routers)?data.known_routers.map(router=>({...router,provenance:router.provenance||'saved plan'})):[];routerPolicies=new Map(meshcoreRouters.map(router=>[router.id,router.policy||'optional']));if(!meshcoreRouters.some(router=>router.id===selectedKnownRouterId))selectedKnownRouterId=null;manualRouters=Array.isArray(data.manual_routers)?clone(data.manual_routers):[];ensureManualRouterNames();mark('a',data.a||[59.9139,10.7522]);mark('b',data.b||[59.95,10.85]);coords('a');coords('b');buildSettings();syncPlanningMode();renderMeshcoreRouters();renderManualRouters();renderCoverageTargets();invalidate();$('fit').click();scheduleCoverageCheck();}
 async function applyHistory(from,to){
   if(!from.length)return;
   const invalid=routeMode==='mesh'?null:['a','b'].find(name=>!validEndpointCoords(name));
@@ -3602,8 +3882,14 @@ $('optimize').onclick=async()=>{
     if(revision!==dataSourcesRevision)throw Error('Data sources changed. Estimate again before preparing terrain.');
     if(!routeOperationIsCurrent(operation))throw Error('Route settings changed before terrain preparation. Start again to approve the current settings.');
     pendingRouteContinuation=operation;status('Starting terrain preparation…');await startTerrainPreparation(operation);
-  }catch(error){pendingRouteContinuation=null;status(error.message,true);}
-  finally{if(routePreflightBusy&&!pendingRouteContinuation&&!busy)setRoutePreflightBusy(false);}
+  }catch(error){
+    pendingRouteContinuation=null;
+    if(error.field==='terrain.dom_source'){
+      setRoutePreflightBusy(false);
+      setTerrainDomError(error.message,true);
+    }
+    status(error.message,true);
+  }finally{if(routePreflightBusy&&!pendingRouteContinuation&&!busy)setRoutePreflightBusy(false);}
 };
 $('search-effort').onchange=()=>{searchEffort=$('search-effort').value;recordEdit();invalidate('search effort');};
 $('cancel').onclick=async()=>{if(preparingTerrain){pendingRouteContinuation=null;setRoutePreflightBusy(false);}try{await api('/api/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({job_id:activeJobId})});updateJobCard({kind:activeJobKind||'route',state:'running',phase:'Cancellation requested',message:'Waiting for the planner to confirm cancellation.'});status(preparingTerrain?'Cancelling terrain preparation…':'Cancelling…');}catch(error){status(error.message,true);}};
@@ -3935,7 +4221,7 @@ function linkIssues(link){const issues=[];if(!link.los_clear)issues.push('LOS ob
 function resetRouteResultView(){
   queueMicrotask(refreshSiteSelection);
   closeRouteLinkInspector();
-  $('prediction-spread').hidden=true;
+  $('prediction-spread').hidden=true;$('propagation-summary').hidden=true;
   closeMapSelection(true);
   $('map-analysis-selection').hidden=true;
   routeLayer.clearLayers();candidateLayer.clearLayers();routeLinkLayers=[];
@@ -3991,7 +4277,7 @@ function renderRouteVerdict({links,band,margin,requested,achieved,resilient}={})
 function render(){
   queueMicrotask(refreshSiteSelection);
   closeRouteLinkInspector();
-  $('prediction-spread').hidden=true;
+  $('prediction-spread').hidden=true;$('propagation-summary').hidden=true;
   closeMapSelection(true);
   const restoreFocus=preserveMapSiteFocus();
   pruneProposedMeshLinks();
@@ -4014,6 +4300,7 @@ function render(){
   const spread=$('prediction-spread'),fade=result.rf_settings?.fade_margin_db;
   spread.textContent=`At an unmeasured site, signal strength often differs from the prediction by about ±${formatMetric(calibration.new_site_sigma_db)} dB. The ${formatMetric(fade)} dB fade margin covers changes over time (σ ≈ ${formatMetric(calibration.time_variability_sigma_db)} dB).`;
   spread.hidden=!Number.isFinite(fade);
+  const propagationCopy=$('propagation-summary');propagationCopy.textContent=propagationSummaryText(result.propagation);propagationCopy.hidden=!propagationCopy.textContent;
   {const diagnostic=$('candidate-search-diagnostic'),took=`Search took ${Number(result.elapsed_seconds||0).toFixed(1)} s.`;diagnostic.textContent=diagnostic.textContent?`${diagnostic.textContent} · ${took}`:took;diagnostic.hidden=false;$('rf-validation-note').hidden=true;}
   const linkSelector=$('analysis-link-select');linkSelector.replaceChildren();links.forEach((link,index)=>{const option=document.createElement('option');option.value=String(index);option.textContent=`${index+1}. ${analysisSiteLabel(link.source_id)} → ${analysisSiteLabel(link.target_id)} · ${(link.distance_m/1000).toFixed(2)} km · ${link.worst_margin_db.toFixed(1)} dB`;linkSelector.append(option);});$('analysis-link-picker').hidden=!links.length;
   const sites=Object.fromEntries(result.route.map(site=>[site.id,site]));

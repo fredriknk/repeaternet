@@ -358,7 +358,7 @@ pub async fn assess(
         let settings = coverage_http::settings(job.get("settings"))?;
         let (terrain, revision) = coverage_http::open_coverage_terrain(&context)?;
         let transform = Transformer::new(terrain.crs()).map_err(terrain_invalid)?;
-        let rf = route_inputs::rf(&job["radio_settings"]["rf"])?;
+        let rf = route_inputs::rf(&job["radio_settings"]["rf"], context.coverage_model())?;
         let cells = typed_cells(&store, &job)?;
         let grid = CoverageGrid {
             bounds: serde_json::from_value(job["grid_bounds_projected"].clone())

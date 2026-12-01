@@ -334,7 +334,9 @@ pub async fn route(app: AppState, workspace: Workspace, kind: &str) -> ApiResult
                 .map(|alternative| alternative.client_paths.clone())
                 .unwrap_or_default();
             let mut rf = route["rf_settings"].clone();
-            if let Ok(settings) = route_inputs::rf(&rf) {
+            // Only the receiver sensitivity is read, which the engine does not change.
+            let model = route_inputs::ModelContext::route(Default::default());
+            if let Ok(settings) = route_inputs::rf(&rf, model) {
                 rf["effective_sensitivity_dbm"] = json!(settings.effective_sensitivity_dbm().ok());
             }
             let download = RouteDownload {
