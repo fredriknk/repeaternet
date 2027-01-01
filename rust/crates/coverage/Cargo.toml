@@ -6,7 +6,7 @@ rust-version = "1.88"
 description = "Terrain-aware coverage grids and scenario analysis for RepeaterNet"
 
 [dependencies]
-geo = { version = "0.33.1", default-features = false }
+geo = { version = "0.34.0", default-features = false }
 getrandom = "0.4"
 lru = "0.19"
 repeaternet-rf-core = { path = "../rf-core" }
